@@ -2,9 +2,9 @@
 
 | Store | Where | Holds | Written by | Read at boot |
 |---|---|---|---|---|
-| EEPROM emulation | Flash from `0x0803A000` (ST `EEPROM_Emul`, `NB_OF_VARIABLES` = 132, [eeprom_emul_conf.h](../STM32CubeIDE/Core/Inc/eeprom_emul_conf.h)) | `eeprom_vars`, `init_phase`, profile ID, AT+EEPROM user area | `eeprom_set_*()` immediately, `eeprom_profile_write()` (`AT+PROFILE`); nothing at boot | `eeprom_vars_init()` (read only) |
-| LoRaWAN NVM context | Flash page `0x0803F000` (`LORAWAN_NVM_BASE_ADDRESS`) | `LoRaMacNvmData_t`: keys, DevAddr, activation, FCnt, channels, DR, power, RX delays, class, ADR, NbTrans, ... | `lw_nvm_store()` only | `LmHandlerConfigure()` |
-| Flash (const) | `profiles[]` ([init_config.c](../STM32CubeIDE/LoRaWAN/App/init_config.c)) | Configuration profiles | firmware build | `eeprom_vars_init()` (profile copy), `init_post_join()` |
+| EEPROM emulation | Flash from `0x0803A000` (ST `EEPROM_Emul`, `NB_OF_VARIABLES` = 132, [eeprom_emul_conf.h](../STM32CubeIDE/Core/Inc/eeprom_emul_conf.h)) | `eeprom_vars`, `init_phase`, profile ID, AT+EEPROM user area | `eeprom_set_*()` immediately, `eeprom_profile_write()` (`AT+PROFILE`), `eeprom_set_init_phase()` (profile apply); nothing else at boot | `eeprom_vars_init()` (read only) |
+| LoRaWAN NVM context | Flash page `0x0803F000` (`LW_NVM_ADDR`) | `LoRaMacNvmData_t`: keys, DevAddr, activation, FCnt, channels, DR, power, RX delays, class, ADR, NbTrans, ... | `lw_nvm_store()` (every NVM setter, key / DevAddr commands, reset, profile apply) | `LmHandlerConfigure()` (RAM copy first, then flash) |
+| Flash (const) | `profiles[]` ([init_config.c](../STM32CubeIDE/LoRaWAN/App/init_config.c)) | Configuration profiles | firmware build | `eeprom_vars_init()` (EE part), `profile_apply()` (NVM part) |
 | RAM | `eeprom_vars`, `dev_state` | Live copy of the settings, device state | – | filled at every boot |
 
 Code: [eeprom_wrapper.h](../STM32CubeIDE/LoRaWAN/App/eeprom_wrapper.h) / [eeprom_wrapper.c](../STM32CubeIDE/LoRaWAN/App/eeprom_wrapper.c),
@@ -14,13 +14,13 @@ Code: [eeprom_wrapper.h](../STM32CubeIDE/LoRaWAN/App/eeprom_wrapper.h) / [eeprom
 
 | VA | Variable | Default | AT command |
 |---|---|---|---|
-| 1 | `init_phase` (`EE_VA_INIT_PHASE`) | 0 not configured, 1 `AT+PROFILE` stored, 2 configured | – (see [boot.md](boot.md)) |
+| 1 | `init_phase` (`EE_VA_INIT_PHASE`) | 0 not configured, 1 `AT+PROFILE` stored (not applied yet), 2 applied | – (see [boot.md](boot.md)) |
 | 2 | `uart_baud` | 9600 | AT+UART=BR |
 | 3 | `uart_timeout_ms` | 1000 | AT+UART=TIMEOUT |
 | 4 | `dr` | 2 | AT+DR |
 | 5 | `dc` | 0 (OFF) | AT+LW=DC |
 | 6 | `net` | 0 (private) | AT+LW=NET |
-| 7 | `ldro` | 0 (OFF) | AT+LW=LDRO |
+| 7 | reserved (was LDRO; `AT+LW=LDRO` is echo only, the slot is not reused) | | – |
 | 8 | `thld_dbm` | −65 | AT+LW=THLD |
 | 9 | `dumrx` | 1 (ON) | AT+LW=DUMRX |
 | 10 | `port` | 8 | AT+PORT |
@@ -34,42 +34,63 @@ Code: [eeprom_wrapper.h](../STM32CubeIDE/LoRaWAN/App/eeprom_wrapper.h) / [eeprom
 
 - `ee_write()` writes only when the value changed. A write may trigger `EE_CleanUp()`, which erases
   flash pages and stalls the CPU: not during a LoRaWAN TX / RX window.
-- `eeprom_profile_write(id)` (from `AT+PROFILE`): `init_phase = INIT_PHASE_NONE` first, `eeprom_vars = profiles[id].ee`,
-  the profile's 13 EE variables, the profile ID, `init_phase = INIT_PHASE_FIRST` last (only if all writes succeeded).
+- `eeprom_profile_write(id)` (from `AT+PROFILE`) writes in this order: `init_phase = INIT_PHASE_NONE`; DR, DC, NET, THLD, DUMRX, PORT,
+  RETRY, CT, LOWPOWER; UART_BR, UART_TIMEOUT, WDT (active only after a reset, so just before the ID); PROFILE_ID;
+  `init_phase = INIT_PHASE_FIRST` last, only if all writes succeeded. On a failure it reloads `eeprom_vars` with `eeprom_vars_init()`
+  and returns `EE_WRITE_ERROR`; `eeprom_vars` is set to the profile only after everything was written.
 - `eeprom_vars_init()` only reads: without a valid profile ID `eeprom_vars` is the default profile's EE part in RAM and the
-  phase is NONE; stored EE variables (e.g. set by AT before `AT+PROFILE`) overlay it.
-- The defaults in the table are those of the default profile; the EEPROM holds the live values
+  phase is NONE; an unknown `init_phase` value is taken as NONE; stored EE variables (e.g. set by AT before `AT+PROFILE`) overlay it.
+- DR, DC and NET are **EEPROM-only** settings (`lw_dr_set()`, `lw_dc_set()`, `lw_net_set()`): they change the stack at once and
+  make no NVM store; the EEPROM is the source of truth. `lw_boot_apply()` copies them from `eeprom_vars` into the stack at every boot
+  and after TEST → LWABP.
+- The defaults in the table are those of `PROFILE_DEFAULT`; the EEPROM holds the live values
   (`eeprom_vars`), changed by the AT commands. UART baud, WDT and low power are part of the profile so the
   host knows their values; baud and WDT take effect after a reset.
 
 ## NVM context
 
-- Stored by `lw_nvm_store()` → `LmHandlerNvmDataStore()` → `OnStoreContextRequest()` (lora_app.c) →
-  `AT_event_OnStoreContextRequest()` ([lora_at.c](../STM32CubeIDE/LoRaWAN/App/lora_at.c)): erase + write
-  of the flash page.
-- Only when `nvm_dirty` is set (by the setters) or forced; never in TEST mode
-  ([stack-constraints.md](stack-constraints.md)). FCnt changes do not set `nvm_dirty`. The stack writes flash only
-  if a context group changed; storing an unchanged context costs no erase.
-- Both identity commands (`AT+KEY`, `AT+ID`) store at once.
-  `AT+KEY` / `AT+ID` (MIB path) call `lw_nvm_store(1)` after a successful set (`AT_ERROR` if the store fails: TEST mode, busy,
-  flash error). A store while not activated saves the activation as NONE.
-- Callers: `dev_reset()` (AT+RESET, AT+PROFILE), AT+LW=NET,OFF, `AT+KEY` / `AT+ID`, `init_post_join()`
-  (forced).
-- RAM backup: entering TEST (`LmHandlerHalt()`) copies the context to RAM; `LoRaWAN_Reconfigure()`
-  restores it when leaving TEST.
-- Overwritten after every restore: DC and NET (`LmHandlerConfigure()` defaults), DR (re-applied by
-  `LoRaWAN_ApplyEeprom()`).
+- Stored by `lw_nvm_store()` (no argument) → `LmHandlerNvmDataStore()` → `OnStoreContextRequest()` (lora_app.c) → `lw_nvm_write()`
+  ([lw_core.c](../STM32CubeIDE/LoRaWAN/App/lw_core.c)): `FLASH_IF_Write()` erases and writes the page `LW_NVM_ADDR`
+  (the restore callback calls `lw_nvm_read()`). The stack decides from its group CRCs: an unchanged context is not written (OK).
+  Refused in TEST mode (`LW_ERROR`) and while LoRaMac is busy or an `lw_send()` uplink runs (`LW_BUSY_ERROR`)
+  ([stack-constraints.md](stack-constraints.md)). A failed store flags all groups again, so the next one writes everything.
+  There is no automatic retry.
+- **NVM setters store right away** (`lw_nvm_changed()` → `lw_nvm_store()`): channels, class, ADR, power, UL / DL counters, RX1 / RX2 delay, rept;
+  also for an unchanged value (writes a change left by a failed store; nothing is written if nothing changed). `lw_nvm_defer(true)`
+  suspends it: the profile apply and `AT+LW=ULDL` set several values and store once. In TEST mode the setters apply the value
+  in RAM and return `LW_ERROR`; the change is lost when leaving TEST (`LoRaWAN_Reconfigure()` restores the context saved at TEST entry).
+- `AT+KEY` / `AT+ID` (MIB path) call `lw_nvm_store()` after a successful set; errors are mapped (`AT_BUSY_ERROR`, `AT_ERROR`).
+  A store while not activated saves the activation as NONE.
+- `lw_nvm_store_all()` (flags all groups, then stores): the profile apply (`profile_apply()`) and the boot after a restore from the RAM copy.
+- Entering TEST (`lw_mode_set(1)`) stores first, then `LmHandlerHalt()` copies the context to the stack's RAM copy;
+  `LoRaWAN_Reconfigure()` restores it when leaving TEST.
+- **Reset** (`dev_reset()`: `AT+RESET`, a changing `AT+WDT`, `AT+PROFILE`) calls `lw_nvm_save_for_reset()`:
+  - store OK: the RAM copy is zeroed, the next boot restores from flash like after a power cycle;
+  - LWABP and store refused / failed: `lw_tx_abort()` (restores `NbTrans` after a confirmed uplink) and `LmHandlerHalt()` copy the
+    current context into the RAM copy; the next boot restores from it (`lw_ctx_from_ram()`) and `auto_init_run()` stores it to flash;
+  - TEST: the RAM copy from TEST entry is kept (same boot path).
+  A watchdog reset also leaves the RAM copy, so it takes the same path.
+- Overwritten after every restore: DC and NET (`LmHandlerConfigure()` defaults) and DR; all three are set again by `lw_boot_apply()`
+  from EEPROM.
+- FCnt progress reaches flash only with a store; a power cycle loses the progress since the last store
+  ([known-issues.md](known-issues.md)).
 
 ## Profiles and live data ([init_config.h](../STM32CubeIDE/LoRaWAN/App/init_config.h))
 
-- `profiles[PROFILE_COUNT]` (`const`, flash): configuration profiles, currently one (`PROFILE_DEFAULT`).
-  A profile has an **EE part** (`EepromVars_t`: UART baud and timeout, DR, DC, NET, LDRO, THLD, DUMRX, port,
+- `profiles[PROFILE_COUNT]` (`const`, flash): configuration profiles, currently three (`PROFILE_DEFAULT`, `PROFILE_EU868`, `PROFILE_DEFAULT_CLASS_B`).
+  A profile has an **EE part** (`EepromVars_t`: UART baud and timeout, DR, DC, NET, THLD, DUMRX, port,
   retry, WDT, CT, low power) and an **NVM part** (`NvmVars_t`: 16 channels, ADR, class, power, RX1 / RX2
   delay, rept). The default profile: 8 channels 863.8-865.2 MHz DR0-5 (8..15 disabled), ADR off, class A,
   power 18, RX delays 1000 / 10000 ms, rept 1; EE defaults as in the table above.
+  `PROFILE_DEFAULT_CLASS_B`: the same as the default profile, except class B and RX2 delay 2000 ms. Accepted by `profile_check()`
+  only with Class B compiled in (`LORAMAC_CLASSB_ENABLED`, [lorawan_conf.h](../STM32CubeIDE/LoRaWAN/Target/lorawan_conf.h), now 1).
+  `PROFILE_EU868`: 8 channels 868.1, 868.3, 868.5, 867.1, 867.3, 867.5, 867.7, 867.9 MHz DR0-5 (8..15 disabled),
+  ADR on, class A, power 14 (applied FORCE = conducted dBm; the code comment: 14 dBm + 2.15 dBi = 16 dBm EIRP, the EU868
+  maximum), RX delays 1000 / 2000 ms, rept 1. EE part: UART 9600 / 1000 ms, DR 0, DC ON, NET public, THLD 0 (LBT off), DUMRX OFF, port 8, retry 1, WDT on, CT 1 (strict LoRaWAN), low power AUTOON.
+  Differs from the default profile in: DR, DC, NET, THLD, DUMRX, CT, ADR, power, RX2 delay, channel set.
 - `eeprom_vars` (RAM, `EepromVars_t`): `eeprom_vars_init()` starts it as a copy of the EE part of the stored profile (RAM only, not written to EEPROM); it holds the
   current settings (the code reads them from here; the `eeprom_set_*()` setters update it and EEPROM). The NVM part of a
-  profile has no RAM copy: `auto_init` reads `profiles[id].nvm` directly and after the apply the NVM context is the
+  profile has no RAM copy: `profile_apply()` reads `profiles[id].nvm` directly and after the apply the NVM context is the
   source of truth (network MAC commands change these values).
 - Device identity (AppSKey, NwkSKey, DevAddr) is not in the firmware and not in a profile: it lives in the NVM
   context, set by `AT+KEY` / `AT+ID`. Switching profiles keeps it.

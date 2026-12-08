@@ -34,21 +34,20 @@ flowchart TD
 | `lora_command.c` | AT command table, line reception, error printing |
 | `lora_at.c` | AT handlers: parameter parsing, calls into the C API, response text, `AT_event_*` outputs |
 | `lw_types.h` | `LW_Status_t`, `LW_TxResult_t`, TX/RX callback types |
-| `lw_core` | NVM context get/store (`lw_nvm_store()`), mode LWABP/TEST (`lw_mode_set()`, `lw_mode_get()` = LoRaMac stopped), `lw_abp_deactivate()` |
-| `lw_config` | Region, DR, channels (`lw_ch_set()`, `lw_ch_disable()`), class, ADR, power, DC, NET, RX delays, FCnt (no keys / DevAddr, see [known-issues.md](known-issues.md)) |
-| `lw_link` | `lw_send()`, TX done / RX callbacks, port, retry (confirmed), rept (NbTrans) |
+| `lw_core` | NVM context: store (`lw_nvm_store()`, `lw_nvm_store_all()`, `lw_nvm_changed()` / `lw_nvm_defer()` for the setters), flash callbacks (`lw_nvm_write()` / `lw_nvm_read()`), reset handling (`lw_nvm_save_for_reset()`); ABP activation (`lw_activate()`, `lw_is_activated()`); mode LWABP/TEST (`lw_mode_set()`, `lw_mode_get()` = LoRaMac stopped); `lw_abp_deactivate()` |
+| `lw_config` | Region, DR, channels (`lw_ch_set()`, `lw_ch_disable()`), class, ADR, power, DC, NET, RX delays, FCnt (no keys / DevAddr, see [known-issues.md](known-issues.md)). DR / DC / NET are EEPROM-only and re-applied by `lw_boot_apply()`; the others change the NVM context and store it at once ([persistence.md](persistence.md)) |
+| `lw_link` | `lw_send()` (activates first in phase NONE), TX done / RX callbacks, `lw_tx_abort()`, port, retry (confirmed), rept (NbTrans) |
 | `lw_options` | Seeed options CT / DUMRX / THLD + strong definitions of the middleware weak hooks |
-| `dev_system` | Reset, WDT, log level, UART baud / timeout, low power (auto mode stored in EEPROM), RTC |
-| `lora_app.c` | LmHandler init, configuration and callbacks |
+| `dev_system` | Reset (`dev_reset()`: saves the NVM context first), WDT, log level, UART baud / timeout, low power (auto mode stored in EEPROM), RTC |
+| `lora_app.c` | LmHandler init, configuration and callbacks (store / restore callbacks call `lw_nvm_write()` / `lw_nvm_read()`, join confirm calls `lw_join_confirm()`), `LoRaWAN_StartAbp()`, `LoRaWAN_Reconfigure()` |
 | `init_config` | Data only: configuration profiles (`profiles[]`, const), `eeprom_vars` (RAM copy of the EEPROM part), `dev_state` (`init_phase`, profile ID, `lowpower_once`). Types and constants in `init_config.h` ([persistence.md](persistence.md)) |
-| `auto_init` | Boot decision and autoconfiguration: `auto_init_run()` called from `main()`: not configured → waits for AT commands; otherwise `LoRaWAN_StartAbp()` and `init_post_join()` (profile NVM part once); every boot ends with `LoRaWAN_ApplyEeprom()` (DR / DC / NET). `profile_set()` (`AT+PROFILE`) stores a profile ([boot.md](boot.md)) |
-| `eeprom_wrapper` | EEPROM emulation: `eeprom_vars_init()` fills `eeprom_vars` and `dev_state`, `eeprom_set_*()` setters update `eeprom_vars` and EEPROM ([persistence.md](persistence.md)) |
+| `auto_init` | Boot decision and autoconfiguration: `auto_init_run()` called from `main()`: `lw_boot_apply()` (DR / DC / NET from EEPROM), then `profile_apply()` (activation + NVM part + store) when a profile is pending or the module is not activated; not configured → waits for AT commands. `profile_set()` (`AT+PROFILE`) stores a profile, `profile_report()` prints its state ([boot.md](boot.md)) |
+| `eeprom_wrapper` | EEPROM emulation: `eeprom_vars_init()` fills `eeprom_vars` and `dev_state`, `eeprom_set_*()` setters update `eeprom_vars` and EEPROM, `eeprom_profile_write()` stores a profile's EE part ([persistence.md](persistence.md)) |
 | `demo_funcs` | Demo and debug helpers, not part of the boot: `print_config()` prints the active configuration (reads NVM context, secure element, EEPROM / RAM variables; keys in clear) |
 | `test_rf` | AT+TEST mode: RF test functions using the radio directly |
 
-CubeMX code in `STM32CubeIDE/Core/` (`main.c`, `sys_app.c`, `sys_conf.h`, `usart.c`, ...): edit only
-inside `USER CODE` blocks. Exception (decision 2026-11-13): the ST AT files `lora_at.c`, `lora_command.c`, `lora_at.h` are edited
-outside USER CODE, because the project has no `.ioc` file and CubeMX cannot regenerate them.
+CubeMX is no longer used (decision 2026-12-08): generated code in `STM32CubeIDE/Core/` (`main.c`, `sys_app.c`, `sys_conf.h`, `usart.c`, ...)
+and the ST example code may be edited. Our additions are kept apart where practical (inside `USER CODE BEGIN/END` blocks or in our own files).
 
 ## Data flow
 
@@ -56,7 +55,8 @@ outside USER CODE, because the project has no `.ioc` file and CubeMX cannot rege
   TX done → `OnTxData()` ([lora_app.c](../STM32CubeIDE/LoRaWAN/App/lora_app.c)) → `lw_tx_done()` →
   registered TX-done callback (`AT_msghex_result()` for the AT layer).
 - **Downlink:** `OnRxData()` → `lw_rx_done()` → registered RX callback (`AT_event_receive()`).
-- **AT command:** UART RX → `CMD_Process()` task → command table → handler in `lora_at.c`.
+- **AT command:** UART RX → `CMD_Process()` task → command table → handler in `lora_at.c` (`AT_lw_error()` maps `LW_*` to AT errors).
+- **Configuration change:** AT handler → `lw_*` setter → stack, then `lw_nvm_changed()` → `lw_nvm_store()` → `LmHandlerNvmDataStore()` → `lw_nvm_write()` (flash page). EEPROM settings (DR, DC, NET, port, ...) → `eeprom_set_*()`.
 
 ## Execution model
 

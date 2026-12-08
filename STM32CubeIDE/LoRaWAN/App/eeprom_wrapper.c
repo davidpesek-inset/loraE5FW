@@ -53,7 +53,14 @@ EE_Status eeprom_vars_init(void)
   /* No valid profile ID (EEPROM empty, older firmware) = not configured, whatever init_phase says */
   if ((dev_state.profile_id != PROFILE_NONE) && (EE_ReadVariable32bits(EE_VA_INIT_PHASE, &v) == EE_OK))
   {
-    dev_state.init_phase = (uint8_t)v;
+    if (v <= INIT_PHASE_DONE)
+    {
+      dev_state.init_phase = (uint8_t)v;
+    }
+    else
+    {
+      DEBUG_PRINTF("Unknown init_phase %u, not configured\r\n", (unsigned int)v);
+    }
   }
 
   /* RAM start values: EEPROM part of the stored profile, or of the default profile (not written to EEPROM) */
@@ -67,7 +74,6 @@ EE_Status eeprom_vars_init(void)
   if (EE_ReadVariable32bits(EE_VA_DR, &v) == EE_OK)           { ee->dr              = (uint8_t)v; }
   if (EE_ReadVariable32bits(EE_VA_DC, &v) == EE_OK)           { ee->dc              = (uint8_t)v; }
   if (EE_ReadVariable32bits(EE_VA_NET, &v) == EE_OK)          { ee->net             = (uint8_t)v; }
-  if (EE_ReadVariable32bits(EE_VA_LDRO, &v) == EE_OK)         { ee->ldro            = (uint8_t)v; }
   if (EE_ReadVariable32bits(EE_VA_THLD, &v) == EE_OK)         { ee->thld_dbm        = (int16_t)(uint16_t)v; }
   if (EE_ReadVariable32bits(EE_VA_DUMRX, &v) == EE_OK)        { ee->dumrx           = (uint8_t)v; }
   if (EE_ReadVariable32bits(EE_VA_PORT, &v) == EE_OK)         { ee->port            = (uint8_t)v; }
@@ -90,31 +96,38 @@ EE_Status eeprom_profile_write(uint8_t id)
   ee = &profiles[id].ee;
 
   /* Not configured first, INIT_PHASE_FIRST last: an interrupted write leaves the module
-     not configured, the host repeats AT+PROFILE */
+     not configured, the host repeats AT+PROFILE. UART and WDT (active only after a reset) just
+     before the profile ID: a write failing earlier most likely keeps the old baud rate */
   status = eeprom_set_init_phase(INIT_PHASE_NONE);
-  eeprom_vars = profiles[id].ee;
 
-  status |= ee_write(EE_VA_UART_BR,      ee->uart_baud);
-  status |= ee_write(EE_VA_UART_TIMEOUT, ee->uart_timeout_ms);
   status |= ee_write(EE_VA_DR,           ee->dr);
   status |= ee_write(EE_VA_DC,           ee->dc);
   status |= ee_write(EE_VA_NET,          ee->net);
-  status |= ee_write(EE_VA_LDRO,         ee->ldro);
   status |= ee_write(EE_VA_THLD,         (uint16_t)ee->thld_dbm);
   status |= ee_write(EE_VA_DUMRX,        ee->dumrx);
   status |= ee_write(EE_VA_PORT,         ee->port);
   status |= ee_write(EE_VA_RETRY,        ee->retry);
-  status |= ee_write(EE_VA_WDT,          ee->wdt);
   status |= ee_write(EE_VA_CT,           ee->ct);
   status |= ee_write(EE_VA_LOWPOWER,     ee->lowpower_auto);
-  status |= eeprom_set_profile_id(id);
+  status |= ee_write(EE_VA_UART_BR,      ee->uart_baud);
+  status |= ee_write(EE_VA_UART_TIMEOUT, ee->uart_timeout_ms);
+  status |= ee_write(EE_VA_WDT,          ee->wdt);
+  status |= ee_write(EE_VA_PROFILE_ID,   id);
 
+  if (status == EE_OK)
+  {
+    status = eeprom_set_init_phase(INIT_PHASE_FIRST);
+  }
   if (status != EE_OK)
   {
-    DEBUG_PRINTF("Profile %u not written to EEPROM, init_phase not set\r\n", (unsigned int)id);
+    DEBUG_PRINTF("Profile %u not written to EEPROM\r\n", (unsigned int)id);
+    (void)eeprom_vars_init();   /* RAM copy = what the EEPROM holds now */
     return EE_WRITE_ERROR;
   }
-  return eeprom_set_init_phase(INIT_PHASE_FIRST);
+  /* RAM copy only after the EEPROM holds the whole profile */
+  eeprom_vars = profiles[id].ee;
+  dev_state.profile_id = id;
+  return EE_OK;
 }
 
 EE_Status eeprom_set_uart_baud(uint32_t value)
@@ -145,12 +158,6 @@ EE_Status eeprom_set_net(uint8_t value)
 {
   eeprom_vars.net = value;
   return ee_write(EE_VA_NET, value);
-}
-
-EE_Status eeprom_set_ldro(uint8_t value)
-{
-  eeprom_vars.ldro = value;
-  return ee_write(EE_VA_LDRO, value);
 }
 
 EE_Status eeprom_set_thld(int16_t value)
@@ -195,14 +202,14 @@ EE_Status eeprom_set_lowpower(uint8_t value)
   return ee_write(EE_VA_LOWPOWER, value);
 }
 
-EE_Status eeprom_set_profile_id(uint8_t value)
-{
-  dev_state.profile_id = value;
-  return ee_write(EE_VA_PROFILE_ID, value);
-}
-
 EE_Status eeprom_set_init_phase(uint8_t value)
 {
-  dev_state.init_phase = value;
-  return ee_write(EE_VA_INIT_PHASE, value);
+  EE_Status status = ee_write(EE_VA_INIT_PHASE, value);
+
+  /* RAM follows the EEPROM: a failed write must not report a phase the next boot does not see */
+  if (status == EE_OK)
+  {
+    dev_state.init_phase = value;
+  }
+  return status;
 }

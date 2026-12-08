@@ -27,7 +27,8 @@
 
 #define PROFILE_DEFAULT         0U      /**< Profile applied on the first boot. */
 #define PROFILE_EU868			1U
-#define PROFILE_COUNT           2U      /**< Number of profiles in @c profiles. */
+#define PROFILE_DEFAULT_CLASS_B 2U
+#define PROFILE_COUNT           3U      /**< Number of profiles in @c profiles. */
 #define PROFILE_NONE            0xFFU   /**< No valid profile ID stored in EEPROM. */
 
 /* init_phase values (EEPROM VA 1) */
@@ -50,7 +51,6 @@ typedef struct
   uint8_t  dr;               /* AT+DR=<n> */
   uint8_t  dc;               /* AT+LW=DC     0 = OFF, 1 = ON */
   uint8_t  net;              /* AT+LW=NET    0 = OFF (private), 1 = ON (public) */
-  uint8_t  ldro;             /* AT+LW=LDRO   0 = OFF, 1 = ON, 2 = AUTO (stored only, not applied) */
   int16_t  thld_dbm;         /* AT+LW=THLD */
   uint8_t  dumrx;            /* AT+LW=DUMRX  0 = OFF, 1 = ON */
   uint8_t  port;             /* AT+PORT */

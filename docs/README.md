@@ -27,4 +27,4 @@ API reference: Doxygen comments in the `LoRaWAN/App/*.h` headers
 - Code links: file + function name, e.g. [auto_init.c](../STM32CubeIDE/LoRaWAN/App/auto_init.c) → `auto_init_run()`.
   No line numbers.
 - Only facts verified in the code. Designs not implemented yet go to [known-issues.md](known-issues.md).
-- Paths in the docs are relative to the repo root; firmware code lives in `STM32CubeIDE/`.
+- Paths in the docs are relative to the repo root (the git repo root is the project root); firmware code lives in `STM32CubeIDE/`.

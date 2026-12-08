@@ -160,10 +160,6 @@ void AT_event_Beacon(LmHandlerBeaconParams_t *params);
 
 void AT_event_OnNvmDataChange(LmHandlerNvmContextStates_t state);
 
-void AT_event_OnStoreContextRequest(void *nvm, uint32_t nvm_size);
-
-void AT_event_OnRestoreContextRequest(void *nvm, uint32_t nvm_size);
-
 /* --------------- General commands --------------- */
 /**
   * @brief  Print the version of the AT_Slave FW

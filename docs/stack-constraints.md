@@ -7,49 +7,77 @@ that our code depends on. It is not visible from our code; ignoring it causes re
 ## Configuration and boot
 - `LmHandlerConfigure()` (from `LoRaWAN_Init()` in [lora_app.c](../STM32CubeIDE/LoRaWAN/App/lora_app.c))
   restores the NVM context, then **overwrites DC (region default ON) and NET (public)**. This
-  happens every boot and on TEST → LWABP.
-- EEPROM DR / DC / NET are re-applied by `LoRaWAN_ApplyEeprom()` in `LoRaWAN_Reconfigure()`
-  (TEST → LWABP). At boot `auto_init_run()` calls it as its last step ([boot.md](boot.md)), not `LoRaWAN_Init()`.
+  happens every boot and on TEST → LWABP. `lw_boot_apply()` ([lw_config.c](../STM32CubeIDE/LoRaWAN/App/lw_config.c))
+  puts the EEPROM DR / DC / NET back: it is the first step of `auto_init_run()` ([boot.md](boot.md)) and the last step of
+  `LoRaWAN_Reconfigure()` (TEST → LWABP).
+- **Restore order.** `LmHandlerConfigure()` first tries the stack's **RAM copy** (`NvmBackup`;
+  `MIB_NVM_CTXS` set, which checks the group CRCs). On success `CtxRestoreDone = true` **without any activation check**.
+  Only when the RAM copy is invalid it calls `OnRestoreContextRequest` (our `lw_nvm_read()`, flash page `0x0803F000`); then
+  `CtxRestoreDone` is true only if the restored activation is not NONE. The RAM copy survives a reset without power loss
+  (watchdog, `NVIC_SystemReset()`). `LoRaMacHalt()` (so `LmHandlerHalt()` too) copies the current context into it;
+  `RestoreNvmData()` (LoRaMac.c) **zeroes it after a restore**. `lw_ctx_from_ram()` tells which path ran (`lw_nvm_read()` not called).
+- **`forceRejoin = true` is required.** `LmHandlerJoin(ABP, forceRejoin)` skips the MLME join request when
+  `CtxRestoreDone` is true and `forceRejoin` is false. A context restored from the RAM copy can be not activated while
+  `CtxRestoreDone` is true, so `LoRaWAN_StartAbp()` always passes `true`. The ABP join does not reset FCnt or the MAC parameters.
+- `LmHandlerJoin(ABP)` sets the MIB activation ABP **before** the MLME join request: `LmHandlerJoinStatus()` is SET at once, but
+  the join confirm (`OnJoinRequest`, followed by the request of the default class A) comes from `LmHandlerProcess()` after a 10 ms
+  pending timer, and `LoRaMacIsBusy()` is already false in the timer IRQ before that. `lw_activate()` therefore waits for the
+  confirm (`lw_join_confirm()`) by running `LmHandlerProcess()` itself (at most `LW_ACTIVATE_TIMEOUT_MS`); a class set earlier would be overwritten.
+- **ABP + ADR forces the minimum DR.** In `LoRaMacMcpsRequest()` (LoRaMac.c), `CheckForMinimumAbpDatarate()` is true with ABP,
+  ADR on and `ChannelsDatarateChangedLinkAdrReq` false; the uplink DR is then the region minimum (DR0 in EU868), not the
+  DR set by `AT+DR` / the profile. The flag is set when a `LinkADRReq` raises the DR, cleared by the ABP activation
+  (`LoRaMacMlmeRequest()` join with ABP) and by `ResetMacParameters()`, and is part of the NVM context. With ADR on a non-zero `AT+DR` or profile `dr` therefore has
+  no effect on uplinks until the network has raised the DR. An NVM store made for another reason can include the learned
+  DR and the flag; boot still overwrites the DR from EEPROM, but a restored flag = true means the EEPROM DR is then
+  actually used.
 - After `LoRaMacInitialization()` the MAC is stopped. It is started by `LmHandlerJoin()` or, with
-  an activated restored context, by `LmHandlerConfigure()` itself. Without a restored context
+  an activated restored context, by `LmHandlerConfigure()` itself. Without an activated restored context
   `LoRaWAN_Init()` starts it explicitly (`LoRaMacStart()` at its end), see "Working mode" below.
 
 ## ABP activation
 - Restored activated ABP context ⇒ the device is "joined" right after boot. `LmHandlerSetKey()`,
   `LmHandlerSetDevAddr()`, `LmHandlerSetNetworkID()`, `LmHandlerSetActiveRegion()` are then refused:
   call `lw_abp_deactivate()` ([lw_core.c](../STM32CubeIDE/LoRaWAN/App/lw_core.c)) first.
-- First ABP activation (`LmHandlerJoin(ABP)`, only when the restore did not happen, `CtxRestoreDone` false in
-  LmHandler.c; a restored context with activation NONE counts as not restored): writes DR / power from
-  `LmHandlerParams` (our setters keep them in sync), re-enables default channels 0–2, resets the
-  class to `DefaultClass` (A) after a 10 ms pending timer. No `ResetMacParameters()`.
-- Class B / C only after the activation.
+- ABP activation (`lw_activate()` → `LoRaWAN_StartAbp()` → `LmHandlerJoin(ABP, true)`): only when `CtxRestoreDone` is false
+  it writes DR / power from `LmHandlerParams` (our setters keep them in sync; `lw_boot_apply()` runs before, so the EEPROM DR is the
+  default DR). It re-enables the default channels 0–2 and, at the join confirm, resets the class to `DefaultClass` (A).
+  No `ResetMacParameters()`.
+- Class B / C only after the activation. Class C is accepted by `AT+CLASS=C` but not supported: RxC is not reopened
+  after a boot / store ([known-issues.md](known-issues.md)).
 
 ## Working mode (LWABP / TEST)
 - There is no mode flag: `lw_mode_get()` ([lw_core.c](../STM32CubeIDE/LoRaWAN/App/lw_core.c)) =
   `LoRaMacIsStopped()` (stopped = TEST). LoRaMac must therefore run in every LWABP state, also when
   not activated, and be stopped only in TEST.
-- Keep it that way: no `LoRaMacStart()` / `LoRaMacStop()` / `LmHandlerHalt()` outside `lw_mode_set()`,
-  `LoRaWAN_Init()` and the synchronous stop + start inside `LmHandlerNvmDataStore()`
-  (`LmHandlerHalt()` always stops the MAC, `NvmDataMgmtStoreEnd()` always starts it again).
-- In TEST nothing restarts the MAC: `lw_nvm_store()` refuses, `LmHandlerSend()` returns before it
-  would join (`LoRaMacIsStopped()` check), the only `LmHandlerJoin()` caller is `LoRaWAN_StartAbp()`
-  (`lw_mode_set(0)` and boot).
-- TEST → LWABP: `LmHandlerConfigure()` restarts the MAC for an activated restored context, otherwise
-  `LoRaWAN_StartAbp()` does (`LmHandlerJoin()`).
+- Keep it that way: `LoRaMacStart()` / `LoRaMacStop()` / `LmHandlerHalt()` are called only from `lw_mode_set()`,
+  `LoRaWAN_Init()`, `lw_nvm_save_for_reset()` (halt right before a reset), `LmHandlerJoin()` (via `lw_activate()`) and the synchronous
+  stop + start inside `LmHandlerNvmDataStore()` (`LmHandlerHalt()` always stops the MAC, `NvmDataMgmtStoreEnd()` always starts it again).
+  `lw_nvm_save_for_reset()` leaves the MAC halted: call it only right before `NVIC_SystemReset()`.
+- In TEST nothing restarts the MAC: `lw_nvm_store()` and `lw_activate()` refuse, `lw_send()` checks the mode before
+  `LmHandlerSend()`, the only `LmHandlerJoin()` caller is `LoRaWAN_StartAbp()` (from `lw_activate()`).
+- TEST → LWABP (`lw_mode_set(0)`): `TST_stop()`, `LoRaWAN_Reconfigure()` (`LmHandlerConfigure()` restores the context from the RAM copy
+  taken at TEST entry and restarts the MAC for an activated context), `LoRaMacStart()` if still stopped, then `lw_activate()`
+  only with `init_phase` NONE (with a profile only the boot activates).
+- LWABP → TEST (`lw_mode_set(1)`): busy check, `lw_nvm_store()` first (flash then holds the FCnt progress: a power cycle in TEST
+  restores from flash), then `LmHandlerHalt()` (refreshes the RAM copy) + `LoRaMacStop()`.
 
 ## NVM context
-- Setters set `nvm_dirty`; flash is written only by `lw_nvm_store()`. FCnt changes do not set
-  `nvm_dirty`.
-- The stack writes flash only when a context group changed: `NvmDataMgmtStoreBegin()` returns
-  `NVM_DATA_NO_UPDATED_DATA` when `NvmNotifyFlags` is NONE, `LmHandlerNvmDataStore()` then returns
-  `LORAMAC_HANDLER_NVM_DATA_UP_TO_DATE`, which `lw_nvm_store()` treats as OK. A forced store of an unchanged
-  context costs no flash erase. A store while not activated saves the activation as NONE.
-- No NVM store in TEST mode: `NvmDataMgmtStoreEnd()` calls `LoRaMacStart()` and would restart the MAC.
-  `lw_nvm_store()` refuses it.
+- Flash is written only by `lw_nvm_store()` (there is no dirty flag): `LmHandlerNvmDataStore()` halts the MAC, the stack decides
+  from its group CRCs (`LoRaMacHandleNvm()` sets `NvmNotifyFlags`; `NvmDataMgmtStoreBegin()` returns `NVM_DATA_NO_UPDATED_DATA`
+  when none is set and `LmHandlerNvmDataStore()` then returns `LORAMAC_HANDLER_NVM_DATA_UP_TO_DATE` = OK, no flash write),
+  calls the store callback (`lw_nvm_write()` → `FLASH_IF_Write()`, which erases the page itself) and restarts the MAC.
+- The stack clears its change flags at the end of a store, also after a failed one: `lw_nvm_store()` then flags all groups again
+  (`NvmDataMgmtEvent()`), so the next store writes everything. `lw_nvm_store_all()` flags all groups first (forced write).
+- Refused by `lw_nvm_store()`: TEST mode (`NvmDataMgmtStoreEnd()` calls `LoRaMacStart()` and would restart the MAC), LoRaMac busy
+  and an `lw_send()` uplink in progress (during a confirmed uplink `NbTrans` holds the retry count).
+- Any FCnt change makes the CRCs differ, so a store after an uplink always writes flash.
+- A store while not activated saves the activation as NONE.
 
 ## API usage
 - Use `LoRaMacIsBusy()`, never `LmHandlerIsBusy()`: the latter starts a join when not activated.
 - `UTIL_TIMER` callbacks run in the RTC IRQ: do LoRaWAN calls from a `UTIL_SEQ` task.
+- `lw_activate()` runs `LmHandlerProcess()` in a loop (not `UTIL_SEQ_Run()`, which could re-enter `CMD_Process`): it is called from
+  the boot, from `lw_send()` and from `AT+MODE` handlers, up to 1 s.
 - TEST mode stops the MAC (`LmHandlerHalt()` + `LoRaMacStop()` in `lw_mode_set()`); the RF test
   functions in `test_rf.c` replace the radio callbacks, so leaving TEST needs `LoRaWAN_Reconfigure()`.
 - [lw_options.c](../STM32CubeIDE/LoRaWAN/App/lw_options.c) holds strong definitions of middleware weak

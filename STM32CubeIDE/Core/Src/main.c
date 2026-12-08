@@ -48,7 +48,7 @@
 /* Private variables ---------------------------------------------------------*/
 
 /* USER CODE BEGIN PV */
-uint8_t nvm_dirty = 0;
+
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/

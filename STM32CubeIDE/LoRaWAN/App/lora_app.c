@@ -38,6 +38,8 @@
 #include "main.h"
 #include "LoRaMac.h"
 #include "eeprom_wrapper.h"
+#include "lw_core.h"
+#include "lw_config.h"
 #include "lw_link.h"
 /* USER CODE END Includes */
 
@@ -212,39 +214,14 @@ static uint8_t FLASH_RAM_buffer[FLASH_IF_BUFFER_SIZE];
 /* Exported functions ---------------------------------------------------------*/
 /* USER CODE BEGIN EF */
 
-/* ABP activation, only if not active yet */
+/* ABP activation, only if not active yet. forceRejoin = true: with false LmHandlerJoin() skips the
+   join request when a context was restored (CtxRestoreDone, e.g. from the RAM copy) but is not
+   activated. The ABP join does not reset FCnt or the MAC parameters */
 void LoRaWAN_StartAbp(void)
 {
   if (LmHandlerJoinStatus() != LORAMAC_HANDLER_SET)
   {
-    LmHandlerJoin(ACTIVATION_TYPE_ABP, false);
-  }
-}
-
-/* LmHandlerConfigure() overwrites NET, DC and the handler DR with the defaults:
-   apply the values set by AT+LW=NET, AT+LW=DC and AT+DR (EEPROM). Called after every LmHandlerConfigure()
-   (boot: auto_init_run()). Stack only, writes no EEPROM */
-void LoRaWAN_ApplyEeprom(void)
-{
-	DEBUG_PRINTF("Applying DR, NET, DC configuration from eeprom, since they are overwritten with LoRaMac defaults on LmHandlerConfigure()\r\n");
-  MibRequestConfirm_t mib;
-  bool adr = false;
-
-  mib.Type = MIB_PUBLIC_NETWORK;
-  mib.Param.EnablePublicNetwork = (eeprom_vars.net != 0U);
-  LoRaMacMibSetRequestConfirm(&mib);
-  LmHandlerSetDutyCycleEnable(eeprom_vars.dc != 0U);
-
-  /* LmHandlerSetTxDatarate() refuses the DR while ADR is on: ADR is switched off only for this call */
-  LmHandlerGetAdrEnable(&adr);
-  if (adr)
-  {
-    LmHandlerSetAdrEnable(false);
-  }
-  LmHandlerSetTxDatarate((int8_t)eeprom_vars.dr);
-  if (adr)
-  {
-    LmHandlerSetAdrEnable(true);
+    LmHandlerJoin(ACTIVATION_TYPE_ABP, true);
   }
 }
 
@@ -255,7 +232,7 @@ void LoRaWAN_Reconfigure(void)
 {
 	DEBUG_PRINTF("Reconfiguring LoRaWAN stack with eeprom user values\r\n");
 	LmHandlerConfigure(&LmHandlerParams);
-	LoRaWAN_ApplyEeprom();
+	(void)lw_boot_apply();
 }
 /* USER CODE END EF */
 
@@ -375,6 +352,7 @@ static void OnJoinRequest(LmHandlerJoinParams_t *joinParams)
   /* USER CODE BEGIN OnJoinRequest_1 */
   if (joinParams != NULL)
   {
+    lw_join_confirm(joinParams->Status == LORAMAC_HANDLER_SUCCESS);   /* lw_activate() waits for it */
     AT_event_join(joinParams);
   }
   /* USER CODE END OnJoinRequest_1 */
@@ -473,9 +451,9 @@ static void OnNvmDataChange(LmHandlerNvmContextStates_t state)
 static void OnStoreContextRequest(void *nvm, uint32_t nvm_size)
 {
   /* USER CODE BEGIN OnStoreContextRequest_1 */
-
+  /* Flash at LW_NVM_ADDR (FLASH_IF_Write() erases the page itself); lw_nvm_store() reports the result */
+  lw_nvm_write(nvm, nvm_size);
   /* USER CODE END OnStoreContextRequest_1 */
-  AT_event_OnStoreContextRequest(nvm, nvm_size);
   /* USER CODE BEGIN OnStoreContextRequest_Last */
 
   /* USER CODE END OnStoreContextRequest_Last */
@@ -484,9 +462,10 @@ static void OnStoreContextRequest(void *nvm, uint32_t nvm_size)
 static void OnRestoreContextRequest(void *nvm, uint32_t nvm_size)
 {
   /* USER CODE BEGIN OnRestoreContextRequest_1 */
-
+  /* Same flash address (LW_NVM_ADDR); also tells auto_init_run() that the context came from flash
+     (lw_ctx_from_ram()) */
+  lw_nvm_read(nvm, nvm_size);
   /* USER CODE END OnRestoreContextRequest_1 */
-  AT_event_OnRestoreContextRequest(nvm, nvm_size);
   /* USER CODE BEGIN OnRestoreContextRequest_Last */
 
   /* USER CODE END OnRestoreContextRequest_Last */

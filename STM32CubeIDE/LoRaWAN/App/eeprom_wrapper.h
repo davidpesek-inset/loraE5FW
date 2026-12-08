@@ -21,7 +21,7 @@
 #define EE_VA_DR                4U
 #define EE_VA_DC                5U
 #define EE_VA_NET               6U
-#define EE_VA_LDRO              7U
+/* 7 reserved: was LDRO (AT+LW=LDRO is echo-only), not reused so old data cannot be misread */
 #define EE_VA_THLD              8U
 #define EE_VA_DUMRX             9U
 #define EE_VA_PORT              10U
@@ -42,8 +42,9 @@ EE_Status ee_write(uint16_t va, uint32_t data);
    Writes nothing. No valid profile ID (EEPROM empty, older firmware): init_phase = INIT_PHASE_NONE. */
 EE_Status eeprom_vars_init(void);
 
-/* AT+PROFILE: eeprom_vars = profiles[id].ee, writes it and the profile ID to EEPROM.
-   init_phase = INIT_PHASE_NONE first, INIT_PHASE_FIRST last (only if all writes succeeded). */
+/* AT+PROFILE: writes profiles[id].ee and the profile ID to EEPROM. init_phase = INIT_PHASE_NONE first,
+   UART + WDT just before the profile ID, INIT_PHASE_FIRST last (only if all writes succeeded).
+   eeprom_vars = profiles[id].ee only after success; after a failure eeprom_vars_init() reloads it. */
 EE_Status eeprom_profile_write(uint8_t id);
 
 /* Setters: RAM copy (eeprom_vars / dev_state) + EEPROM (written only when the value changes). */
@@ -52,7 +53,6 @@ EE_Status eeprom_set_uart_timeout(uint16_t value);
 EE_Status eeprom_set_dr(uint8_t value);
 EE_Status eeprom_set_dc(uint8_t value);
 EE_Status eeprom_set_net(uint8_t value);
-EE_Status eeprom_set_ldro(uint8_t value);
 EE_Status eeprom_set_thld(int16_t value);
 EE_Status eeprom_set_dumrx(uint8_t value);
 EE_Status eeprom_set_port(uint8_t value);
@@ -60,7 +60,7 @@ EE_Status eeprom_set_retry(uint8_t value);
 EE_Status eeprom_set_wdt(uint8_t value);
 EE_Status eeprom_set_ct(uint8_t value);
 EE_Status eeprom_set_lowpower(uint8_t value);
-EE_Status eeprom_set_profile_id(uint8_t value);
+/* Exception: dev_state.init_phase changes only when the EEPROM write succeeded. */
 EE_Status eeprom_set_init_phase(uint8_t value);
 
 #endif /* LORAWAN_APP_EEPROM_WRAPPER_H_ */

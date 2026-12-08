@@ -67,8 +67,6 @@ LW_Status_t lw_dr_set(uint8_t dr){
 		DEBUG_PRINTF("DR not stored in EEPROM\r\n");
 		return LW_ERROR;
 	}
-	/* EU868 only (single region build) */
-	nvm_dirty = 1U;      /* LoRaWAN NVM context changed: stored at AT+LW=NET,OFF / AT+RESET */
 	return LW_OK;
 }
 
@@ -142,7 +140,7 @@ LW_Status_t lw_ch_set(uint32_t id, uint32_t dr_min, uint32_t dr_max, uint32_t fr
 		(ch->Band == band) &&
 		(((nvm->RegionGroup2.ChannelsMask[0] >> id) & 1U) != 0U)){
 		DEBUG_PRINTF("Channel %u not changed\r\n", (unsigned int)id);
-		return LW_OK;
+		return lw_nvm_changed();      /* writes a change left by a failed store */
 	}
 
 	/* LoRaMacIsBusy(), not LmHandlerIsBusy(): the latter starts a join when not activated */
@@ -159,8 +157,7 @@ LW_Status_t lw_ch_set(uint32_t id, uint32_t dr_min, uint32_t dr_max, uint32_t fr
 	ch->Band = band;
 	nvm->RegionGroup2.ChannelsMask[0] |= (uint16_t)(1U << id);
 
-	nvm_dirty = 1U;      /* LoRaWAN NVM context changed: stored at AT+LW=NET,OFF / AT+RESET */
-	return LW_OK;
+	return lw_nvm_changed();
 }
 
 LW_Status_t lw_ch_disable(uint32_t id){
@@ -176,9 +173,9 @@ LW_Status_t lw_ch_disable(uint32_t id){
 	}
 	ch = &nvm->RegionGroup2.Channels[id];
 
-	/* Already disabled and cleared: nothing to set, nothing to store */
+	/* Already disabled and cleared: nothing to set */
 	if ((ch->Frequency == 0U) && (((nvm->RegionGroup2.ChannelsMask[0] >> id) & 1U) == 0U)){
-		return LW_OK;
+		return lw_nvm_changed();      /* writes a change left by a failed store */
 	}
 
 	/* LoRaMacIsBusy(), not LmHandlerIsBusy(): the latter starts a join when not activated */
@@ -194,8 +191,7 @@ LW_Status_t lw_ch_disable(uint32_t id){
 	ch->Band = 0U;
 	nvm->RegionGroup2.ChannelsMask[0] &= (uint16_t)~(1U << id);
 
-	nvm_dirty = 1U;      /* LoRaWAN NVM context changed */
-	return LW_OK;
+	return lw_nvm_changed();
 }
 
 LW_Status_t lw_class_set(DeviceClass_t class){
@@ -204,23 +200,69 @@ LW_Status_t lw_class_set(DeviceClass_t class){
 		DEBUG_PRINTF("Class %c refused by the stack\r\n", 'A' + (int)class);
 		return LW_ERROR;
 	}
-	nvm_dirty = 1;
+	return lw_nvm_changed();
+}
+
+/**
+ * @brief Writes the TX power index and the antenna gain, as current and default values.
+ *
+ * @param idx  Power index (0 = MaxEirp).
+ * @param gain Antenna gain [dBi].
+ * @retval LW_OK          Success.
+ * @retval LW_PARAM_ERROR Index refused by LmHandlerSetTxPower().
+ */
+static LW_Status_t lw_power_apply(int8_t idx, float gain){
+	MibRequestConfirm_t mib;
+
+	if (LmHandlerSetTxPower(idx) != LORAMAC_HANDLER_SUCCESS){    /* MIB + LmHandlerParams.TxPower */
+		DEBUG_PRINTF("Power index %d refused by the stack\r\n", (int)idx);
+		return LW_PARAM_ERROR;
+	}
+	mib.Type = MIB_CHANNELS_DEFAULT_TX_POWER;
+	mib.Param.ChannelsDefaultTxPower = idx;
+	LoRaMacMibSetRequestConfirm(&mib);
+	mib.Type = MIB_ANTENNA_GAIN;
+	mib.Param.AntennaGain = gain;
+	LoRaMacMibSetRequestConfirm(&mib);
+	mib.Type = MIB_DEFAULT_ANTENNA_GAIN;
+	mib.Param.DefaultAntennaGain = gain;
+	LoRaMacMibSetRequestConfirm(&mib);
 	return LW_OK;
 }
 
 LW_Status_t lw_adr_set(bool adr){
+	LoRaMacNvmData_t *nvm;
+	GetPhyParams_t get;
+	bool adr_old = false;
+
+	/* LoRaMacIsBusy(), not LmHandlerIsBusy(): the latter starts a join when not activated */
+	if (LoRaMacIsBusy()){
+		DEBUG_PRINTF("LoRaMac busy, cannot set ADR\r\n");
+		return LW_BUSY_ERROR;
+	}
 	DEBUG_PRINTF("Setting ADR %s\r\n", adr ? "ON" : "OFF");
+	LmHandlerGetAdrEnable(&adr_old);
 	if (LmHandlerSetAdrEnable(adr) != LORAMAC_HANDLER_SUCCESS){
 		DEBUG_PRINTF("ADR refused by the stack\r\n");
 		return LW_ERROR;
 	}
-	nvm_dirty = 1;
-	return LW_OK;
+	/* OFF -> ON: the network sets the power by LinkADRReq as an index below MaxEirp. A FORCE power
+	   (index 0 with a changed antenna gain) would shift it: back to index 0, region antenna gain */
+	if (adr && !adr_old){
+		if (lw_nvm_get(&nvm) != LW_OK){
+			return LW_ERROR;
+		}
+		get.Attribute = PHY_DEF_ANTENNA_GAIN;
+		if (lw_power_apply(0, RegionGetPhyParam(nvm->MacGroup2.Region, &get).fValue) != LW_OK){
+			return LW_ERROR;
+		}
+	}
+	return lw_nvm_changed();
 }
 
 LW_Status_t lw_power_set(long dbm, bool force){
-	MibRequestConfirm_t mib;
 	LoRaMacNvmData_t *nvm;
+	LW_Status_t ret;
 	GetPhyParams_t get;
 	float gain;
 	int8_t idx;
@@ -265,27 +307,17 @@ LW_Status_t lw_power_set(long dbm, bool force){
 		}
 
 		DEBUG_PRINTF("Setting power %d dBm (index %d)\r\n", (int)dbm, (int)idx);
-		if (LmHandlerSetTxPower(idx) != LORAMAC_HANDLER_SUCCESS){    /* MIB + LmHandlerParams.TxPower */
-			DEBUG_PRINTF("Power index %d refused by the stack\r\n", (int)idx);
-			return LW_PARAM_ERROR;
+		ret = lw_power_apply(idx, gain);
+		if (ret != LW_OK){
+			return ret;
 		}
-		mib.Type = MIB_CHANNELS_DEFAULT_TX_POWER;
-		mib.Param.ChannelsDefaultTxPower = idx;
-		LoRaMacMibSetRequestConfirm(&mib);
-		mib.Type = MIB_ANTENNA_GAIN;
-		mib.Param.AntennaGain = gain;
-		LoRaMacMibSetRequestConfirm(&mib);
-		mib.Type = MIB_DEFAULT_ANTENNA_GAIN;
-		mib.Param.DefaultAntennaGain = gain;
-		LoRaMacMibSetRequestConfirm(&mib);
-
-		/* Index and antenna gain live in the LoRaWAN NVM context: stored at AT+LW=NET,OFF / AT+RESET */
-		nvm_dirty = 1U;
 	}
 	else{
 		DEBUG_PRINTF("Power not changed\r\n");
 	}
-	return LW_OK;
+	/* Index and antenna gain live in the NVM context. Also when unchanged: writes a change left
+	   by a failed store */
+	return lw_nvm_changed();
 }
 
 LW_Status_t lw_dc_set(bool enable){
@@ -295,7 +327,6 @@ LW_Status_t lw_dc_set(bool enable){
 		DEBUG_PRINTF("Duty cycle not stored in EEPROM\r\n");
 		return LW_ERROR;
 	}
-	nvm_dirty = 1U;
 	return LW_OK;
 }
 
@@ -311,7 +342,6 @@ LW_Status_t lw_net_set(uint8_t public){
 		DEBUG_PRINTF("Network type not stored in EEPROM\r\n");
 		return LW_ERROR;
 	}
-	nvm_dirty = 1U;
 	return LW_OK;
 }
 
@@ -328,7 +358,7 @@ LW_Status_t lw_ul_set(uint32_t ul){
 		ul = 1U;
 	}
 
-	/* Set and store only when something changes */
+	/* Set only when something changes */
 	if (fcnt->FCntUp != (ul - 1U)){
 		/* LoRaMacIsBusy(), not LmHandlerIsBusy(): the latter starts a join when not activated */
 		if (LoRaMacIsBusy()){
@@ -337,12 +367,11 @@ LW_Status_t lw_ul_set(uint32_t ul){
 		}
 		DEBUG_PRINTF("Setting next uplink counter %u\r\n", (unsigned int)ul);
 		fcnt->FCntUp = ul - 1U;
-		nvm_dirty = 1U;
 	}
 	else{
 		DEBUG_PRINTF("Uplink counter not changed\r\n");
 	}
-	return LW_OK;
+	return lw_nvm_changed();
 }
 
 LW_Status_t lw_dl_set(uint32_t dl){
@@ -358,7 +387,7 @@ LW_Status_t lw_dl_set(uint32_t dl){
 	   with FCnt 0 (after a counter reset on the network server) would be refused as a duplicate */
 	dl_stack = (dl == 0U) ? FCNT_DOWN_INITIAL_VALUE : dl;
 
-	/* Set and store only when something changes */
+	/* Set only when something changes */
 	if (fcnt->FCntDown != dl_stack){
 		/* LoRaMacIsBusy(), not LmHandlerIsBusy(): the latter starts a join when not activated */
 		if (LoRaMacIsBusy()){
@@ -368,12 +397,11 @@ LW_Status_t lw_dl_set(uint32_t dl){
 		DEBUG_PRINTF("Setting downlink counter %u\r\n", (unsigned int)dl);
 		fcnt->FCntDown = dl_stack;
 		nvm->Crypto.LastDownFCnt = dl_stack;   /* the stack keeps it together with FCntDown */
-		nvm_dirty = 1U;
 	}
 	else{
 		DEBUG_PRINTF("Downlink counter not changed\r\n");
 	}
-	return LW_OK;
+	return lw_nvm_changed();
 }
 
 LW_Status_t lw_rx1Delay_set(uint32_t delay){
@@ -382,8 +410,7 @@ LW_Status_t lw_rx1Delay_set(uint32_t delay){
 		DEBUG_PRINTF("RX1 delay refused by the stack\r\n");
 		return LW_ERROR;
 	}
-	nvm_dirty = 1U;
-	return LW_OK;
+	return lw_nvm_changed();
 }
 
 LW_Status_t lw_rx2Delay_set(uint32_t delay){
@@ -392,7 +419,35 @@ LW_Status_t lw_rx2Delay_set(uint32_t delay){
 		DEBUG_PRINTF("RX2 delay refused by the stack\r\n");
 		return LW_ERROR;
 	}
-	nvm_dirty = 1U;
-	return LW_OK;
+	return lw_nvm_changed();
+}
+
+LW_Status_t lw_boot_apply(void){
+	MibRequestConfirm_t mib;
+	LW_Status_t status = LW_OK;
+	bool adr = false;
+
+	DEBUG_PRINTF("Applying DR, DC and NET from EEPROM (LmHandlerConfigure() overwrites them)\r\n");
+	mib.Type = MIB_PUBLIC_NETWORK;
+	mib.Param.EnablePublicNetwork = (eeprom_vars.net != 0U);
+	if (LoRaMacMibSetRequestConfirm(&mib) != LORAMAC_STATUS_OK){
+		DEBUG_PRINTF("Network type refused by the stack\r\n");
+		status = LW_ERROR;
+	}
+	LmHandlerSetDutyCycleEnable(eeprom_vars.dc != 0U);
+
+	/* LmHandlerSetTxDatarate() refuses the DR while ADR is on: ADR is switched off only for this call */
+	LmHandlerGetAdrEnable(&adr);
+	if (adr){
+		LmHandlerSetAdrEnable(false);
+	}
+	if (LmHandlerSetTxDatarate((int8_t)eeprom_vars.dr) != LORAMAC_HANDLER_SUCCESS){
+		DEBUG_PRINTF("DR %u refused by the stack\r\n", (unsigned int)eeprom_vars.dr);
+		status = LW_ERROR;
+	}
+	if (adr){
+		LmHandlerSetAdrEnable(true);
+	}
+	return status;
 }
 

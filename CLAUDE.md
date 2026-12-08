@@ -9,7 +9,8 @@ Project brief, roles, doc pointers: @context.md
 - Git: read-only commands (`status`, `log`, `diff`, `show`, `blame`...) are allowed without asking.
   Never run commands that change the repository or working tree state (`commit`, `push`, `switch`,
   `checkout`, `reset`, `rm`, `add`, `stash`, `merge`, `rebase`...) unless explicitly asked.
-- CubeMX-generated files: edit only inside `USER CODE BEGIN/END` blocks.
+- CubeMX is no longer used: generated and ST example code may be edited. Keep our additions apart
+  from it where practical (inside `USER CODE BEGIN/END` blocks or in our own files).
 - Keep **LF** line endings in source files (Python on Windows: open with `newline=''`).
 - Tiny printf has no `%l`: use `%u`/`%d` with casts.
 - Test builds go to a scratch directory; do not touch the project `Debug/` build.

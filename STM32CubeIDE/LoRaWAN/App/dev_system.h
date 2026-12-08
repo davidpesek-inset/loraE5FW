@@ -14,8 +14,9 @@
 /**
  * @brief Resets the MCU (AT+RESET).
  *
- * Stores the changed LoRaWAN NVM context (lw_nvm_store(0), not in TEST mode), waits until
- * the pending trace/UART output is sent and calls NVIC_SystemReset(). Does not return.
+ * Saves the LoRaWAN NVM context for the next boot (lw_nvm_save_for_reset(): flash, or the stack's RAM
+ * copy when the store is not possible; aborts an uplink in progress then), waits until the pending
+ * trace/UART output is sent and calls NVIC_SystemReset(). Does not return.
  */
 void dev_reset(void);
 

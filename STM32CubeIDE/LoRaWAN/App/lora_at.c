@@ -33,7 +33,6 @@
 #include "utilities_def.h"
 #include "radio.h"
 #include "lora_info.h"
-#include "flash_if.h"
 #include "eeprom_wrapper.h"
 
 /* USER CODE BEGIN Includes */
@@ -68,15 +67,6 @@
  * User application data buffer size
  */
 #define LORAWAN_APP_DATA_BUFFER_MAX_SIZE            242
-
-/*---------------------------------------------------------------------------*/
-/*                             LoRaWAN NVM configuration                     */
-/*---------------------------------------------------------------------------*/
-/**
-  * @brief LoRaWAN NVM Flash address
-  * @note last 2 sector of a 128kBytes device
-  */
-#define LORAWAN_NVM_BASE_ADDRESS                    ((void *)0x0803F000UL)
 
 /* USER CODE BEGIN PD */
 
@@ -129,6 +119,8 @@ static void print_d(int32_t value);
 static void print_u(uint32_t value);
 
 /* USER CODE BEGIN PFP */
+/* lw_* result -> AT error code: LW_PARAM_ERROR / LW_BUSY_ERROR kept, anything else AT_ERROR */
+static ATEerror_t AT_lw_error(LW_Status_t status);
 /* USER CODE END PFP */
 
 /* Exported functions --------------------------------------------------------*/
@@ -288,20 +280,6 @@ void AT_event_OnNvmDataChange(LmHandlerNvmContextStates_t state)
   {
     APP_LOG(TS_OFF, VLEVEL_M, "NVM DATA RESTORED\r\n");
   }
-}
-
-void AT_event_OnStoreContextRequest(void *nvm, uint32_t nvm_size)
-{
-  /* store nvm in flash */
-  if (FLASH_IF_Erase(LORAWAN_NVM_BASE_ADDRESS, FLASH_PAGE_SIZE) == FLASH_IF_OK)
-  {
-    FLASH_IF_Write(LORAWAN_NVM_BASE_ADDRESS, (const void *)nvm, nvm_size);
-  }
-}
-
-void AT_event_OnRestoreContextRequest(void *nvm, uint32_t nvm_size)
-{
-  FLASH_IF_Read(nvm, LORAWAN_NVM_BASE_ADDRESS, nvm_size);
 }
 
 /* --------------- General commands --------------- */
@@ -507,8 +485,15 @@ ATEerror_t AT_ADR_get(const char *param)
   /* USER CODE END AT_ADR_get_2 */
 }
 
+/* AT+ADR=ON|OFF -> +ADR: ON|OFF
+   OFF keeps the DR the device uses now (set by the network with ADR on): it is written to the stack
+   and the EEPROM (lw_dr_set()) before ADR is switched off */
 ATEerror_t AT_ADR_set(const char *param){
 	bool adr = false;
+	bool adr_old = false;
+	LW_Status_t ret;
+	MibRequestConfirm_t mib;
+
 	if (strcasecmp(param, "ON") == 0){
 		adr = true;
 	}
@@ -519,8 +504,24 @@ ATEerror_t AT_ADR_set(const char *param){
 		return AT_PARAM_ERROR;
 	}
 
-	if (lw_adr_set(adr) != LW_OK){
-		return AT_ERROR;
+	/* before lw_dr_set(): a refused lw_adr_set() must not leave the EEPROM DR changed */
+	if (LoRaMacIsBusy()){
+		return AT_BUSY_ERROR;
+	}
+	LmHandlerGetAdrEnable(&adr_old);
+	if (!adr && adr_old){
+		mib.Type = MIB_CHANNELS_DATARATE;
+		if (LoRaMacMibGetRequestConfirm(&mib) != LORAMAC_STATUS_OK){
+			return AT_ERROR;
+		}
+		ret = lw_dr_set((uint8_t)mib.Param.ChannelsDatarate);
+		if (ret != LW_OK){
+			return AT_lw_error(ret);
+		}
+	}
+	ret = lw_adr_set(adr);
+	if (ret != LW_OK){
+		return AT_lw_error(ret);
 	}
 	AT_PPRINTF("+ADR: %s\r\n", adr == true ? "ON" : "OFF");
 	return AT_OK;
@@ -667,7 +668,7 @@ ATEerror_t AT_DeviceClass_set(const char *param)
   }
 
   if (errorStatus != LW_OK){
-    return AT_ERROR;
+    return AT_lw_error(errorStatus);
   }
   AT_PPRINTF("+CLASS: %c\r\n", param[0]);
   return AT_OK;
@@ -817,13 +818,7 @@ ATEerror_t AT_profile_set(const char *param){
 /* AT+PROFILE? | AT+PROFILE -> +PROFILE: <n>, DONE | +PROFILE: <n>, PENDING | +PROFILE: NONE
    PENDING: stored by AT+PROFILE, applying it at boot failed (repeated at the next boot) */
 ATEerror_t AT_profile_get(const char *param){
-	if (dev_state.init_phase == INIT_PHASE_NONE){
-		AT_PPRINTF("+PROFILE: NONE\r\n");
-	}
-	else{
-		AT_PPRINTF("+PROFILE: %u, %s\r\n", (unsigned int)dev_state.profile_id,
-				(dev_state.init_phase == INIT_PHASE_DONE) ? "DONE" : "PENDING");
-	}
+	profile_report();
 	return AT_OK;
 }
 
@@ -884,6 +879,7 @@ ATEerror_t AT_ch_set(const char *param){
 	uint32_t freq;
 	uint32_t dr_min;
 	uint32_t dr_max;
+	LW_Status_t ret;
 
 	id = strtoul(p, &end, 10);
 	if ((end == p) || (*end != ',') || (id >= 16U)){
@@ -907,8 +903,9 @@ ATEerror_t AT_ch_set(const char *param){
 		return AT_PARAM_ERROR;
 	}
 
-	if (lw_ch_set(id, dr_min, dr_max, freq) != LW_OK){
-		return AT_ERROR;
+	ret = lw_ch_set(id, dr_min, dr_max, freq);
+	if (ret != LW_OK){
+		return AT_lw_error(ret);
 	}
 
 	AT_PPRINTF("+CH: %u,%u,DR%u:DR%u\r\n", id, freq, dr_min, dr_max);
@@ -918,6 +915,7 @@ ATEerror_t AT_ch_set(const char *param){
 /* AT+MODE=LWABP|TEST -> +MODE: LWABP|TEST */
 ATEerror_t AT_mode_set(const char *param){
 	uint8_t mode;
+	LW_Status_t ret;
 	if (strcasecmp(param, "LWABP") == 0){
 		mode = 0;
 	}
@@ -928,8 +926,9 @@ ATEerror_t AT_mode_set(const char *param){
 		return AT_PARAM_ERROR;
 	}
 
-	if (lw_mode_set(mode) != LW_OK){
-		return AT_ERROR;
+	ret = lw_mode_set(mode);
+	if (ret != LW_OK){
+		return AT_lw_error(ret);
 	}
 
 	AT_PPRINTF("+MODE: %s\r\n", (lw_mode_get() == 1U) ? "TEST" : "LWABP");
@@ -1002,7 +1001,7 @@ ATEerror_t AT_power_set(const char *param){
 
 	ret = lw_power_set(dbm, force);
 	if (ret != LW_OK){
-		return ret;
+		return AT_lw_error(ret);
 	}
 
 	mib.Type = MIB_NVM_CTXS;
@@ -1041,7 +1040,7 @@ static ATEerror_t AT_lw_dc_set(const char *val){
 }
 
 /* AT+LW=NET,ON|OFF -> +LW: NET, ON|OFF   (ON = public network sync word, OFF = private)
-   NET,OFF is the last command of the ESP driver configuration block: the NVM context is stored here */
+   EEPROM setter: the NVM setters of the ESP driver configuration block store themselves */
 static ATEerror_t AT_lw_net_set(const char *val){
 	uint8_t on;
 
@@ -1058,14 +1057,6 @@ static ATEerror_t AT_lw_net_set(const char *val){
 	   EEPROM: LmHandlerConfigure() overwrites it with LORAWAN_PUBLIC_NETWORK */
 	if (lw_net_set(on) != LW_OK){
 		return AT_ERROR;
-	}
-
-	/* NET,OFF = end of the ESP configuration block: store the changed configuration
-	   (in TEST mode it stays dirty, the store would restart LoRaMac) */
-	if ((on == 0U) && (lw_mode_get() == 0U)){
-		if (lw_nvm_store(0U) != LW_OK){
-			return AT_ERROR;
-		}
 	}
 
 	AT_PPRINTF("+LW: NET, %s\r\n", (on != 0U) ? "ON" : "OFF");
@@ -1106,7 +1097,9 @@ static ATEerror_t AT_lw_uldl_set(const char *val){
 	uint32_t ul;
 	uint32_t dl;
 
-	/* Not in TEST mode: the NVM store below restarts LoRaMac (AT_nvm_store) */
+	LW_Status_t ret;
+
+	/* Not in TEST mode: the NVM store below would restart LoRaMac */
 	if (lw_mode_get() != 0U){
 		return AT_ERROR;
 	}
@@ -1122,8 +1115,18 @@ static ATEerror_t AT_lw_uldl_set(const char *val){
 	if ((end == val) || (*end != '\0')){
 		return AT_PARAM_ERROR;
 	}
-	if (lw_ul_set(ul) != LW_OK || lw_dl_set(dl) != LW_OK){
-		return AT_ERROR;
+	/* both counters, then one store */
+	lw_nvm_defer(true);
+	ret = lw_ul_set(ul);
+	if (ret == LW_OK){
+		ret = lw_dl_set(dl);
+	}
+	lw_nvm_defer(false);
+	if (ret == LW_OK){
+		ret = lw_nvm_store();
+	}
+	if (ret != LW_OK){
+		return AT_lw_error(ret);
 	}
 
 	AT_PPRINTF("+LW: ULDL %u, %u\r\n", (unsigned)ul, (unsigned)dl);    /* tiny_vsnprintf_like: no %l */
@@ -1318,6 +1321,7 @@ ATEerror_t AT_delay_set(const char *param){
 	const char *val = strchr(param, ',');
 	char *end;
 	uint32_t rxDelay;
+	LW_Status_t ret;
 
 	/* AT+DELAY=RX1 | AT+DELAY=RX2 (no value) reads the delay, same as AT+LW=<par> */
 	if (val == NULL){
@@ -1330,20 +1334,19 @@ ATEerror_t AT_delay_set(const char *param){
 	}
 
 	if (strncasecmp(param, "RX1,", 4) == 0){
-		if (lw_rx1Delay_set(rxDelay) != LW_OK){
-			return AT_ERROR;
-		}
+		ret = lw_rx1Delay_set(rxDelay);
 	}
 	else if (strncasecmp(param, "RX2,", 4) == 0){
-		if (lw_rx2Delay_set(rxDelay) != LW_OK){
-			return AT_ERROR;
-		}
+		ret = lw_rx2Delay_set(rxDelay);
 	}
 	else{
 		return AT_PARAM_ERROR;
 	}
+	if (ret != LW_OK){
+		return AT_lw_error(ret);
+	}
 
-	AT_PPRINTF("+DELAY: %u\r\n", (unsigned long)rxDelay);
+	AT_PPRINTF("+DELAY: %u\r\n", (unsigned int)rxDelay);
 	return AT_OK;
 }
 
@@ -1445,6 +1448,7 @@ ATEerror_t AT_key_set(const char *param){
 	char hex[33];
 	uint8_t i;
 	MibRequestConfirm_t mib;
+	LW_Status_t ret;
 
 	if (val == NULL){
 		return AT_PARAM_ERROR;
@@ -1483,9 +1487,11 @@ ATEerror_t AT_key_set(const char *param){
 	for (i = 0; i < 16U; i++){
 		snprintf(&hex[2U * i], 3, "%02X", key[i]);
 	}
-	/* identity stored right away (flash written only when the context changed) */
-	if (lw_nvm_store(1U) != LW_OK){
-		return AT_ERROR;
+	/* identity stored right away (flash written only when the context changed). TEST mode: the key is
+	   set in RAM, the store fails (AT_ERROR) and leaving TEST restores the context saved at TEST entry */
+	ret = lw_nvm_store();
+	if (ret != LW_OK){
+		return AT_lw_error(ret);
 	}
 	AT_PPRINTF("+KEY: %s %s\r\n", name, hex);
 	return AT_OK;
@@ -1498,6 +1504,7 @@ ATEerror_t AT_id_set(const char *param){
 	const char *val = strchr(param, ',');
 	uint8_t id[4];
 	MibRequestConfirm_t mib;
+	LW_Status_t ret;
 
 	if ((val == NULL) || ((size_t)(val - param) != 7U) || (strncasecmp(param, "DevAddr", 7) != 0)){
 		return AT_PARAM_ERROR;
@@ -1521,9 +1528,10 @@ ATEerror_t AT_id_set(const char *param){
 		return AT_ERROR;
 	}
 
-	/* identity stored right away (flash written only when the context changed) */
-	if (lw_nvm_store(1U) != LW_OK){
-		return AT_ERROR;
+	/* identity stored right away (flash written only when the context changed). TEST mode: as AT+KEY */
+	ret = lw_nvm_store();
+	if (ret != LW_OK){
+		return AT_lw_error(ret);
 	}
 	AT_PPRINTF("+ID: DevAddr, %02X:%02X:%02X:%02X\r\n", id[0], id[1], id[2], id[3]);
 	return AT_OK;
@@ -2024,5 +2032,18 @@ static void print_u(uint32_t value)
 }
 
 /* USER CODE BEGIN PrFD */
+/* Maps a lw_* status to the AT error code */
+static ATEerror_t AT_lw_error(LW_Status_t status){
+	switch (status){
+	case LW_OK:
+		return AT_OK;
+	case LW_PARAM_ERROR:
+		return AT_PARAM_ERROR;
+	case LW_BUSY_ERROR:
+		return AT_BUSY_ERROR;
+	default:
+		return AT_ERROR;
+	}
+}
 
 /* USER CODE END PrFD */

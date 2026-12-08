@@ -11,6 +11,16 @@
 #include "lw_types.h"
 
 /**
+ * @brief Flash address of the LoRaWAN NVM context (one 2 KB page).
+ *
+ * The only definition: the store / restore callbacks in lora_app.c call lw_nvm_write() / lw_nvm_read().
+ */
+#define LW_NVM_ADDR             ((void *)0x0803F000UL)
+
+/** Longest wait for the ABP join confirm in lw_activate() [ms]. */
+#define LW_ACTIVATE_TIMEOUT_MS  1000U
+
+/**
  * @brief Gets a pointer to the LoRaMac NVM context (MIB_NVM_CTXS).
  *
  * The context holds the whole LoRaWAN state: keys, DevAddr, frame counters, channels,
@@ -24,36 +34,139 @@
 LW_Status_t lw_nvm_get(LoRaMacNvmData_t** nvm);
 
 /**
- * @brief Stores the LoRaWAN NVM context to flash.
+ * @brief Stores the LoRaWAN NVM context to flash, synchronously.
  *
- * Stored only when a setter changed the configuration (@c nvm_dirty) or @p force = 1.
- * LmHandlerNvmDataStore() itself writes the flash only when the context CRC changed;
- * every write erases a 2 KB page. FCntUp changes of the uplinks do not set @c nvm_dirty.
+ * The stack decides from its own change flags (group CRCs, LoRaMacHandleNvm()): an unchanged context
+ * is not written (no flash erase) and counts as success. A write takes about 45 ms (page erase +
+ * programming), the CPU stalls meanwhile.
  *
- * Not possible in TEST mode: NvmDataMgmtStoreEnd() would restart LoRaMac (LoRaMacStart);
- * @c nvm_dirty stays set.
+ * On a failure all context groups are marked as changed again (NvmDataMgmtEvent()), so the next store
+ * writes everything. There is no automatic retry.
  *
- * @param force 1 = store even without a pending change, 0 = only when @c nvm_dirty is set.
- * @retval LW_OK         Stored, or nothing to store.
- * @retval LW_ERROR      TEST mode, or the store failed.
- * @retval LW_BUSY_ERROR LoRaMac busy (TX / RX windows in progress).
+ * The store halts and restarts LoRaMac (LmHandlerNvmDataStore()).
+ *
+ * Not possible in TEST mode: NvmDataMgmtStoreEnd() would restart LoRaMac (LoRaMacStart()).
+ *
+ * @retval LW_OK         Stored, or nothing changed.
+ * @retval LW_ERROR      TEST mode, or the store / flash write failed.
+ * @retval LW_BUSY_ERROR LoRaMac busy, or an lw_send() uplink is in progress.
  */
-LW_Status_t lw_nvm_store(uint8_t force);
+LW_Status_t lw_nvm_store(void);
+
+/**
+ * @brief Marks all NVM context groups as changed, then stores (lw_nvm_store()).
+ *
+ * Writes the whole context also when the stack saw no change. Used by the profile apply at boot and
+ * after a restore from the RAM copy (see lw_ctx_from_ram()).
+ *
+ * @return See lw_nvm_store().
+ */
+LW_Status_t lw_nvm_store_all(void);
+
+/**
+ * @brief Called by the NVM setters after a change: stores, unless stores are deferred.
+ *
+ * @return LW_OK while deferred, otherwise see lw_nvm_store().
+ */
+LW_Status_t lw_nvm_changed(void);
+
+/**
+ * @brief Defers the stores of lw_nvm_changed() (several setters, one store afterwards).
+ *
+ * @param defer true = lw_nvm_changed() does not store, false = stores again. The caller stores
+ *              itself after switching it off.
+ */
+void lw_nvm_defer(bool defer);
+
+/**
+ * @brief Writes the NVM context to flash (#LW_NVM_ADDR). Store callback of the stack (lora_app.c).
+ *
+ * FLASH_IF_Write() erases the page itself. The result is reported by lw_nvm_store().
+ *
+ * @param nvm      Context to write.
+ * @param nvm_size Size [bytes].
+ */
+void lw_nvm_write(const void *nvm, uint32_t nvm_size);
+
+/**
+ * @brief Reads the NVM context from flash (#LW_NVM_ADDR). Restore callback of the stack (lora_app.c).
+ *
+ * LmHandlerConfigure() calls it only when the RAM copy of the context is not valid (see
+ * lw_ctx_from_ram()).
+ *
+ * @param nvm      Destination.
+ * @param nvm_size Size [bytes].
+ */
+void lw_nvm_read(void *nvm, uint32_t nvm_size);
+
+/**
+ * @brief Tells whether the last LmHandlerConfigure() restored the context from the RAM copy.
+ *
+ * True when lw_nvm_read() was not called: the stack used its RAM copy (watchdog reset, or a dev_reset()
+ * that could not store, see lw_nvm_save_for_reset()). Meaningful at boot, before the next
+ * LmHandlerConfigure() (TEST -> LWABP).
+ *
+ * @return true = restored from RAM, false = restored from flash (or nothing valid found).
+ */
+bool lw_ctx_from_ram(void);
+
+/**
+ * @brief Saves the NVM context before a software reset (dev_reset()).
+ *
+ * The stack keeps a RAM copy of the context (MIB_NVM_BKP_CTXS) that survives a reset without power loss;
+ * LmHandlerConfigure() restores from it before trying flash.
+ * - Store OK (lw_nvm_store()): clears the RAM copy, the next boot restores from flash like a power cycle.
+ * - LWABP, store refused (busy) or failed: aborts an lw_send() uplink in progress (lw_tx_abort()) and halts
+ *   LoRaMac (LmHandlerHalt()), which copies the current context into the RAM copy. The next boot
+ *   restores it from RAM and stores it to flash (auto_init_run()).
+ * - TEST mode: keeps the RAM copy taken at TEST entry (lw_mode_set(1)); the next boot restores and
+ *   stores it the same way.
+ *
+ * Leaves LoRaMac halted when the store was not possible: call it only right before the reset.
+ */
+void lw_nvm_save_for_reset(void);
+
+/**
+ * @brief Tells whether an ABP session is active.
+ *
+ * @return true = activated (LmHandlerJoinStatus() SET).
+ */
+bool lw_is_activated(void);
+
+/**
+ * @brief Activates ABP with the keys and DevAddr of the NVM context, and waits for the join confirm.
+ *
+ * Does nothing when already activated. Otherwise LoRaWAN_StartAbp() (forceRejoin = true) and
+ * LmHandlerProcess() until the join confirm, at most #LW_ACTIVATE_TIMEOUT_MS. The confirm sets the
+ * stack's default class: waiting for it keeps a class set afterwards from being overwritten.
+ *
+ * Runs LmHandlerProcess() itself (not UTIL_SEQ_Run(), which could re-enter CMD_Process).
+ *
+ * @retval LW_OK    Activated.
+ * @retval LW_ERROR TEST mode, or no join confirm.
+ */
+LW_Status_t lw_activate(void);
+
+/**
+ * @brief Join confirm of the stack (OnJoinRequest in lora_app.c), for lw_activate().
+ *
+ * @param success true = the activation succeeded.
+ */
+void lw_join_confirm(bool success);
 
 /**
  * @brief Sets the working mode (AT+MODE).
  *
- * - 0 = LWABP: from TEST stops the radio test and reinitialises LoRaMac (LoRaWAN_Reconfigure()),
- *   then activates ABP (LoRaWAN_StartAbp()) when not activated yet. With a restored ABP session
- *   nothing is activated again.
- * - 1 = TEST: stops LoRaMac (LmHandlerHalt(), LoRaMacStop()), the radio is free for the RF tests.
- *   LmHandlerHalt() also refreshes the RAM backup of the NVM context.
- *
- * The first ABP activation goes through MLME_JOIN: LoRaMac is busy for a few ms afterwards.
+ * - 0 = LWABP: from TEST stops the radio test and reinitialises LoRaMac (LoRaWAN_Reconfigure()) and
+ *   starts LoRaMac when it stays stopped. Activates ABP (lw_activate()) only without a profile
+ *   (init_phase INIT_PHASE_NONE); with a profile only the boot activates.
+ * - 1 = TEST: stores the NVM context (an AT+RESET in TEST restores it from flash), then stops LoRaMac
+ *   (LmHandlerHalt(), LoRaMacStop()); the radio is free for the RF tests. LmHandlerHalt() also
+ *   refreshes the RAM copy of the NVM context used by LoRaWAN_Reconfigure().
  *
  * @param mode 0 = LWABP, 1 = TEST.
  * @retval LW_OK         Success (also when the mode does not change).
- * @retval LW_ERROR      Unknown mode.
+ * @retval LW_ERROR      Unknown mode, or the activation failed.
  * @retval LW_BUSY_ERROR LWABP -> TEST while LoRaMac is busy.
  */
 LW_Status_t lw_mode_set(uint8_t mode);
@@ -63,7 +176,7 @@ LW_Status_t lw_mode_set(uint8_t mode);
  *
  * TEST mode = LoRaMac stopped (LoRaMacIsStopped()). LoRaMac runs in every LWABP state, also
  * when not activated: LoRaWAN_Init() starts it after LmHandlerConfigure(), lw_mode_set(0)
- * starts it through LoRaWAN_StartAbp().
+ * starts it when leaving TEST.
  *
  * @retval 0 LWABP.
  * @retval 1 TEST.
@@ -75,15 +188,14 @@ uint8_t lw_mode_get(void);
  *
  * LmHandlerJoinStatus() then returns RESET, so the LmHandler setters refused after the activation
  * work again (LmHandlerSetKey, LmHandlerSetDevAddr, LmHandlerSetNetworkID, LmHandlerSetActiveRegion).
- * Activate again with lw_mode_set(0).
+ * Activate again with lw_activate().
  *
  * Kept: keys, DevAddr, FCnt, channels, DR, TX power (the whole NVM context, only the activation changes).
  *
  * While deactivated:
- * - uplinks are refused (#LW_NOT_JOINED),
+ * - uplinks are refused (#LW_NOT_JOINED) when a profile is configured,
  * - LmHandlerIsBusy() would start a join by itself (not called by this application),
  * - an NVM store (lw_nvm_store(), dev_reset()) saves NONE: the module then boots not activated.
- *   @c nvm_dirty is not set here, but a store of other pending changes saves it too.
  *
  * @retval LW_OK         Deactivated, or not activated (nothing to do).
  * @retval LW_ERROR      TEST mode, or the MIB request was refused.

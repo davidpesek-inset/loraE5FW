@@ -20,7 +20,6 @@ const InitConfig_t profiles[PROFILE_COUNT] =
       .dr              = 2U,
       .dc              = 0U,
       .net             = 0U,
-      .ldro            = 0U,
       .thld_dbm        = -65,
       .dumrx           = 1U,
       .port            = 8U,
@@ -51,6 +50,47 @@ const InitConfig_t profiles[PROFILE_COUNT] =
       .rept     = 1U,
     },
   },
+
+  [PROFILE_DEFAULT_CLASS_B] =
+    {
+      .ee =
+      {
+        .uart_baud       = 9600U,
+        .uart_timeout_ms = 1000U,
+        .dr              = 2U,
+        .dc              = 0U,
+        .net             = 0U,
+        .thld_dbm        = -65,
+        .dumrx           = 1U,
+        .port            = 8U,
+        .retry           = 1U,
+        .wdt             = 1U,
+        .ct              = 0U,
+        .lowpower_auto   = 1U,        /* AUTOON */
+      },
+      .nvm =
+      {
+        .ch =
+        {
+          [0] = { 863800000U, 0U, 5U },
+          [1] = { 864000000U, 0U, 5U },
+          [2] = { 864200000U, 0U, 5U },
+          [3] = { 864400000U, 0U, 5U },
+          [4] = { 864600000U, 0U, 5U },
+          [5] = { 864800000U, 0U, 5U },
+          [6] = { 865000000U, 0U, 5U },
+          [7] = { 865200000U, 0U, 5U },
+          /* 8..15: disabled */
+        },
+        .adr      = false,
+        .class    = CLASS_B,
+        .power    = 18,
+        .rx1Delay = 1000U,
+        .rx2Delay = 2000U,
+        .rept     = 1U,
+      },
+    },
+
   [PROFILE_EU868] =
   {
     .ee =
@@ -60,7 +100,6 @@ const InitConfig_t profiles[PROFILE_COUNT] =
       .dr              = 0U,		// EU868 default
       .dc              = 1U,		// EU868 default
       .net             = 1U,		// EU868 default
-      .ldro            = 2U,		// EU868 default
       .thld_dbm        = 0,			// EU868 default
       .dumrx           = 0U,		// EU868 default
       .port            = 8U,

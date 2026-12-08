@@ -28,7 +28,7 @@ static void dev_flush_output(void){
 }
 
 void dev_reset(void){
-	(void)lw_nvm_store(0U);
+	lw_nvm_save_for_reset();       /* FCnt progress and anything not stored yet */
 	DEBUG_PRINTF("Resetting device\r\n");
 	dev_flush_output();
 	NVIC_SystemReset();

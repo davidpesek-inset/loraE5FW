@@ -9,10 +9,10 @@
 
 #include "main.h"                /* DEBUG_PRINTF */
 #include "eeprom_wrapper.h"
-#include "app_lorawan.h"         /* MX_LoRaWAN_Process */
 #include "LoRaMac.h"
 #include "LmHandler.h"
-#include "lora_app.h"            /* LoRaWAN_StartAbp, LoRaWAN_ApplyEeprom */
+#include "lora_info.h"           /* LoraInfo_GetPtr: Class B compiled in */
+#include "lora_at.h"             /* AT_PPRINTF */
 #include "sys_app.h"             /* GetDevAddr */
 
 #include "lw_core.h"
@@ -20,49 +20,102 @@
 #include "lw_link.h"
 #include "auto_init.h"
 
-/** After the ABP activation: the profile's NVM part, once (init_phase not INIT_PHASE_DONE). */
-static void init_post_join(const InitConfig_t *p);
+/**
+ * @brief Applies the NVM part of a profile to the stack (channels, ADR, power, RX delays, rept, class).
+ *
+ * The setters' stores are deferred by the caller. ADR before power: switching ADR on resets the power.
+ * Class last.
+ *
+ * @param p Profile.
+ * @return LW_OK, or the result of the first failing setter.
+ */
+static LW_Status_t profile_nvm_apply(const InitConfig_t *p);
+
+/**
+ * @brief Applies profile @p id at boot: ABP activation, NVM part, one store of the whole context,
+ *        init_phase = INIT_PHASE_DONE.
+ *
+ * Any failure leaves init_phase INIT_PHASE_FIRST: the next boot applies the profile again.
+ *
+ * @param id Profile.
+ * @retval LW_OK Applied and stored.
+ * @retval other The failing step.
+ */
+static LW_Status_t profile_apply(uint8_t id);
 
 void auto_init_run(void){
-	if (dev_state.init_phase == INIT_PHASE_NONE){
+	bool applied = false;
+
+	/* First, every boot: LmHandlerConfigure() resets DR, DC and NET. Before any activation, so the
+	   ABP activation takes the EEPROM DR as the default DR */
+	(void)lw_boot_apply();
+
+	if ((dev_state.init_phase == INIT_PHASE_FIRST) ||
+		((dev_state.init_phase == INIT_PHASE_DONE) && !lw_is_activated())){
+		/* FIRST: after AT+PROFILE (or a failed apply). DONE but not activated: the last apply's store
+		   did not reach the flash */
+		/* applied only on success: a failed apply may not have stored, the RAM context below still must be */
+		applied = (profile_apply(dev_state.profile_id) == LW_OK);
+		if (!applied){
+			DEBUG_PRINTF("Profile %u not applied, retried at the next boot\r\n", (unsigned int)dev_state.profile_id);
+			/* DONE but not activated: report PENDING, not DONE (the retry happens in both phases) */
+			if (dev_state.init_phase == INIT_PHASE_DONE){
+				(void)eeprom_set_init_phase(INIT_PHASE_FIRST);
+			}
+		}
+		profile_report();        /* the host waits for it after AT+PROFILE */
+	}
+	else if (dev_state.init_phase == INIT_PHASE_NONE){
 		DEBUG_PRINTF("Modem not configured, waiting for AT+PROFILE\r\n");
 	}
 	else{
-		// keys and DevAddr come from the restored NVM context
-		LoRaWAN_StartAbp();
-		init_post_join(&profiles[dev_state.profile_id]);
+		DEBUG_PRINTF("Modem configured with profile %u\r\n", (unsigned int)dev_state.profile_id);
 	}
 
-	// every boot: LmHandlerConfigure() resets DR, DC and NET (stack only, no EEPROM write)
-	LoRaWAN_ApplyEeprom();
+	/* Context restored from the RAM copy (watchdog reset, or dev_reset() could not store, see
+	   lw_nvm_save_for_reset()): flash may be older, write the context to flash */
+	if (lw_ctx_from_ram() && !applied){
+		DEBUG_PRINTF("NVM context restored from RAM, storing it\r\n");
+		(void)lw_nvm_store_all();
+	}
 }
 
-LW_Status_t profile_set(uint8_t id){
-	uint32_t devaddr = 0U;
-	uint32_t devaddr_uid = 0U;
+LW_Status_t profile_check(uint8_t id){
+	LoraInfo_t *info = LoraInfo_GetPtr();
 
 	if (id >= PROFILE_COUNT){
 		DEBUG_PRINTF("Profile %u does not exist\r\n", (unsigned int)id);
 		return LW_PARAM_ERROR;
 	}
-	if (lw_mode_get() != 0U){
-		DEBUG_PRINTF("TEST mode, cannot set profile\r\n");
-		return LW_ERROR;
+	if ((profiles[id].nvm.class == CLASS_B) && ((info == NULL) || (info->ClassB == 0U))){
+		DEBUG_PRINTF("Profile %u: Class B not compiled in\r\n", (unsigned int)id);
+		return LW_PARAM_ERROR;
 	}
-	/* LoRaMacIsBusy(), not LmHandlerIsBusy(): the latter starts a join when not activated */
-	if (LoRaMacIsBusy()){
+	return LW_OK;
+}
+
+LW_Status_t profile_set(uint8_t id){
+	uint32_t devaddr = 0U;
+	uint32_t devaddr_uid = 0U;
+	LW_Status_t ret;
+
+	ret = profile_check(id);
+	if (ret != LW_OK){
+		return ret;
+	}
+	/* LoRaMacIsBusy(), not LmHandlerIsBusy(): the latter starts a join when not activated.
+	   The store in dev_reset() must not be refused */
+	if (LoRaMacIsBusy() || lw_tx_in_progress()){
 		DEBUG_PRINTF("LoRaMac busy, cannot set profile\r\n");
 		return LW_BUSY_ERROR;
 	}
-	/* not activated: the DevAddr must be set by AT. Without it LmHandlerConfigure() fills the
-	   empty DevAddr from the chip UID (GetDevAddr(), sys_app.c) */
-	if (LmHandlerJoinStatus() != LORAMAC_HANDLER_SET){
-		GetDevAddr(&devaddr_uid);
-		if ((LmHandlerGetDevAddr(&devaddr) != LORAMAC_HANDLER_SUCCESS) || (devaddr == 0U) ||
-				(devaddr == devaddr_uid)){
-			DEBUG_PRINTF("DevAddr not set, cannot set profile\r\n");
-			return LW_ERROR;
-		}
+	/* The DevAddr must be set by AT. Without it LmHandlerConfigure() fills the empty DevAddr from the
+	   chip UID (GetDevAddr(), sys_app.c) */
+	GetDevAddr(&devaddr_uid);
+	if ((LmHandlerGetDevAddr(&devaddr) != LORAMAC_HANDLER_SUCCESS) || (devaddr == 0U) ||
+			(devaddr == devaddr_uid)){
+		DEBUG_PRINTF("DevAddr not set, cannot set profile\r\n");
+		return LW_ERROR;
 	}
 
 	DEBUG_PRINTF("Setting profile %u, applied after the reset\r\n", (unsigned int)id);
@@ -72,54 +125,83 @@ LW_Status_t profile_set(uint8_t id){
 	return LW_OK;
 }
 
-static void init_post_join(const InitConfig_t *p){
-	const NvmVars_t *nvm_ram = &p->nvm;
-	const LwChData_t *ch;
-	uint32_t i;
+void profile_report(void){
+	if (dev_state.init_phase == INIT_PHASE_NONE){
+		AT_PPRINTF("+PROFILE: NONE\r\n");
+	}
+	else{
+		AT_PPRINTF("+PROFILE: %u, %s\r\n", (unsigned int)dev_state.profile_id,
+				(dev_state.init_phase == INIT_PHASE_DONE) ? "DONE" : "PENDING");
+	}
+}
 
-	/* wait for the end of the ABP join. Also after AT+PROFILE: a context stored not activated
-	   counts as not restored (CtxRestoreDone), so LmHandlerJoin() runs the first activation */
-	while (LoRaMacIsBusy()) { MX_LoRaWAN_Process(); }
+static LW_Status_t profile_apply(uint8_t id){
+	LW_Status_t ret;
 
-	if (dev_state.init_phase == INIT_PHASE_DONE){
-		DEBUG_PRINTF("Modem already configured with profile %u\r\n", (unsigned int)dev_state.profile_id);
-		return;
+	ret = profile_check(id);
+	if (ret != LW_OK){
+		return ret;
+	}
+	DEBUG_PRINTF("Applying profile %u\r\n", (unsigned int)id);
+	/* keys and DevAddr come from the restored NVM context */
+	ret = lw_activate();
+	if (ret != LW_OK){
+		return ret;
 	}
 
-	// all config that is saved to NVM - set once, at the boot after AT+PROFILE
-	DEBUG_PRINTF("Applying profile %u\r\n", (unsigned int)dev_state.profile_id);
+	lw_nvm_defer(true);
+	ret = profile_nvm_apply(&profiles[id]);
+	lw_nvm_defer(false);
+	if (ret != LW_OK){
+		return ret;
+	}
+
+	/* One write of the whole context, also when the stack saw no change (activation included) */
+	ret = lw_nvm_store_all();
+	if (ret != LW_OK){
+		return ret;
+	}
+	return (eeprom_set_init_phase(INIT_PHASE_DONE) == EE_OK) ? LW_OK : LW_ERROR;
+}
+
+static LW_Status_t profile_nvm_apply(const InitConfig_t *p){
+	const NvmVars_t *nvm_ram = &p->nvm;
+	const LwChData_t *ch;
+	LW_Status_t ret;
+	uint32_t i;
+
 	for (i = 0U; i < INIT_CH_COUNT; i++){
 		ch = &nvm_ram->ch[i];
 		if (ch->freq != 0U){
-			if (lw_ch_set(i, ch->drmin, ch->drmax, ch->freq) != LW_OK){
-				return;
-			}
+			ret = lw_ch_set(i, ch->drmin, ch->drmax, ch->freq);
 		}
-		else if (lw_ch_disable(i) != LW_OK){
-			return;
+		else{
+			ret = lw_ch_disable(i);
+		}
+		if (ret != LW_OK){
+			return ret;
 		}
 	}
-	if (lw_class_set(nvm_ram->class) != LW_OK){
-		return;
+	ret = lw_adr_set(nvm_ram->adr);
+	if (ret != LW_OK){
+		return ret;
 	}
-	if (lw_adr_set(nvm_ram->adr) != LW_OK){
-		return;
+	ret = lw_power_set((long)nvm_ram->power, true);
+	if (ret != LW_OK){
+		return ret;
 	}
-	if (lw_power_set((long)nvm_ram->power, true) != LW_OK){
-		return;
+	ret = lw_rx1Delay_set(nvm_ram->rx1Delay);
+	if (ret != LW_OK){
+		return ret;
 	}
-	if (lw_rx1Delay_set(nvm_ram->rx1Delay) != LW_OK){
-		return;
+	ret = lw_rx2Delay_set(nvm_ram->rx2Delay);
+	if (ret != LW_OK){
+		return ret;
 	}
-	if (lw_rx2Delay_set(nvm_ram->rx2Delay) != LW_OK){
-		return;
+	ret = lw_rept_set(nvm_ram->rept);
+	if (ret != LW_OK){
+		return ret;
 	}
-	if (lw_rept_set(nvm_ram->rept) != LW_OK){
-		return;
-	}
-	// forced: stores also the activation done by LoRaWAN_StartAbp()
-	if (lw_nvm_store(1U) != LW_OK){
-		return;
-	}
-	eeprom_set_init_phase(INIT_PHASE_DONE);
+	/* Last: a Class B request queues a DeviceTimeReq and starts the beacon search */
+	return lw_class_set(nvm_ram->class);
 }

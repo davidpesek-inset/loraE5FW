@@ -171,7 +171,7 @@ static const struct ATCommand_s ATCommand[] =
     .string = AT_ADR,
     .size_string = sizeof(AT_ADR) - 1,
 #ifndef NO_HELP
-    .help_string = "AT"AT_ADR"=<ADR><CR>. Get or Set the Adaptive Data Rate setting ADR=[0:off, 1:on]\r\n",
+    .help_string = "AT"AT_ADR"=ON|OFF Set Adaptive Data Rate | AT"AT_ADR"? -> 0|1\r\n",
 #endif /* !NO_HELP */
     .get = AT_ADR_get,
     .set = AT_ADR_set,
@@ -182,7 +182,7 @@ static const struct ATCommand_s ATCommand[] =
     .string = AT_DR,
     .size_string = sizeof(AT_DR) - 1,
 #ifndef NO_HELP
-    .help_string = "AT"AT_DR"=<DataRate><CR>. Get or Set the Tx DataRate=[0..7]\r\n",
+    .help_string = "AT"AT_DR"=<0..5>|EU868 Set TX data rate (DR0..DR5 = SF12..SF7), EU868 only checks the region | AT"AT_DR"? -> <n>\r\n",
 #endif /* !NO_HELP */
     .get = AT_DataRate_get,
     .set = AT_DataRate_set,
@@ -239,7 +239,7 @@ static const struct ATCommand_s ATCommand[] =
     .string = AT_PROFILE,
     .size_string = sizeof(AT_PROFILE) - 1,
 #ifndef NO_HELP
-    .help_string = "AT"AT_PROFILE"=<n> Set the configuration profile, applied after a reset\r\n",
+    .help_string = "AT"AT_PROFILE"=<n> Set the configuration profile: resets, applied at boot | AT"AT_PROFILE"? -> NONE | <n>, PENDING | <n>, DONE\r\n",
 #endif /* !NO_HELP */
     .get = AT_profile_get,
     .set = AT_profile_set,

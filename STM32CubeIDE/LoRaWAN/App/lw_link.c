@@ -73,8 +73,7 @@ LW_Status_t lw_rept_set(uint8_t rept){
 		DEBUG_PRINTF("Rept refused by the stack\r\n");
 		return LW_ERROR;
 	}
-	nvm_dirty = 1U;      /* LoRaWAN NVM context changed: stored at AT+LW=NET,OFF / AT+RESET */
-	return LW_OK;
+	return lw_nvm_changed();      /* NbTrans lives in the NVM context */
 }
 
 LW_Status_t lw_send(uint8_t port, const uint8_t *data, uint8_t size, bool confirmed, uint8_t retry){
@@ -94,6 +93,17 @@ LW_Status_t lw_send(uint8_t port, const uint8_t *data, uint8_t size, bool confir
 	if (lw_tx_active || LoRaMacIsBusy()){
 		DEBUG_PRINTF("LoRaMac busy, cannot send\r\n");
 		return LW_BUSY_ERROR;
+	}
+	/* Not activated: with a profile only the boot activates (auto_init_run()). Without a profile
+	   (AT-commands-only setup) the first send activates, so LmHandlerSend() never starts its own join */
+	if (!lw_is_activated()){
+		if (dev_state.init_phase != INIT_PHASE_NONE){
+			DEBUG_PRINTF("Not activated, cannot send\r\n");
+			return LW_NOT_JOINED;
+		}
+		if (lw_activate() != LW_OK){
+			return LW_NOT_JOINED;
+		}
 	}
 	/* LmHandlerSend() would send an empty frame instead of a too long payload */
 	if (LoRaMacQueryTxPossible(size, &txInfo) != LORAMAC_STATUS_OK){
@@ -164,6 +174,17 @@ uint8_t lw_send_max_size(void){
 
 bool lw_tx_in_progress(void){
 	return lw_tx_active;
+}
+
+void lw_tx_abort(void){
+	MibRequestConfirm_t mib;
+
+	if (lw_tx_active && lw_tx_confirmed){
+		mib.Type = MIB_CHANNELS_NB_TRANS;
+		mib.Param.ChannelsNbTrans = lw_tx_saved_nbtrans;
+		LoRaMacMibSetRequestConfirm(&mib);
+	}
+	lw_tx_active = false;
 }
 
 void lw_tx_done(LmHandlerTxParams_t *params){

@@ -13,7 +13,7 @@ Goals in detail: [docs/vision.md](docs/vision.md).
   management. Currently EU868 and ABP only.
 
 ## Paths
-- `STM32CubeIDE/`: firmware project (currently the git repo; will move to the root).
+- `STM32CubeIDE/`: firmware project (the git repo root is the project root).
   App code in `LoRaWAN/App/`, CubeMX code in `Core/`, middleware in `Libs/`.
 - `docs/`: project documentation, index [docs/README.md](docs/README.md). API reference: Doxygen in
   the headers.

@@ -36,15 +36,15 @@ LW_Status_t lw_retry_set(uint8_t retry);
 /**
  * @brief Sets the number of transmissions of an unconfirmed uplink (AT+REPT).
  *
- * Sets NbTrans (MIB_CHANNELS_NB_TRANS) in the LoRaWAN NVM context. With ADR on, the server
- * (LinkADRReq NbRep) and the ADR backoff may change it.
+ * Sets NbTrans (MIB_CHANNELS_NB_TRANS) in the LoRaWAN NVM context and stores it (lw_nvm_changed()).
+ * With ADR on, the server (LinkADRReq NbRep) and the ADR backoff may change it.
  *
  * @param rept Number of transmissions 1..15 (1 = no repetition).
- * @retval LW_OK          Success.
+ * @retval LW_OK          Set and stored.
  * @retval LW_PARAM_ERROR Out of 1..15.
  * @retval LW_BUSY_ERROR  LoRaMac busy or an lw_send() uplink in progress
  *                        (a confirmed uplink holds the retry count in NbTrans).
- * @retval LW_ERROR       MIB request refused.
+ * @retval LW_ERROR       MIB request refused, or the store failed.
  */
 LW_Status_t lw_rept_set(uint8_t rept);
 
@@ -55,6 +55,9 @@ LW_Status_t lw_rept_set(uint8_t rept);
  * - confirmed: @p retry = number of transmissions (< 1 -> 1, > 15 -> 15), used as NbTrans
  *   for this uplink only and restored in lw_tx_done().
  * - unconfirmed: NbTrans set by lw_rept_set(), @p retry is ignored.
+ *
+ * Not activated: without a profile (init_phase INIT_PHASE_NONE) the ABP session is activated first
+ * (lw_activate()); with a profile only the boot activates and the send is refused (#LW_NOT_JOINED).
  *
  * @param port      FPort 1..223 (0 is refused).
  * @param data      Payload, may be NULL when @p size = 0.
@@ -67,7 +70,7 @@ LW_Status_t lw_rept_set(uint8_t rept);
  * @retval LW_BUSY_ERROR   LoRaMac busy or the previous lw_send() uplink not finished.
  * @retval LW_LENGTH_ERROR Payload too long for the current DR.
  * @retval LW_DUTYCYCLE    Duty cycle restriction.
- * @retval LW_NOT_JOINED   No active session.
+ * @retval LW_NOT_JOINED   No active session (profile configured, or the activation failed).
  * @retval LW_NO_CHANNEL   No free channel (LBT) or another send error.
  * @note With any result other than LW_OK nothing was sent and no callback comes.
  */
@@ -88,6 +91,14 @@ uint8_t lw_send_max_size(void);
  * @return true from a successful lw_send() until lw_tx_done() reports its end.
  */
 bool lw_tx_in_progress(void);
+
+/**
+ * @brief Forgets the lw_send() uplink in progress (before a reset, lw_nvm_save_for_reset()).
+ *
+ * Restores NbTrans (AT+REPT) after a confirmed uplink, as lw_tx_done() does, so the context saved for
+ * the reset keeps REPT. No callback is called. Does not stop the stack: the caller halts LoRaMac.
+ */
+void lw_tx_abort(void);
 
 /**
  * @brief End of an uplink, to be called from OnTxData (lora_app.c) for every TX event.

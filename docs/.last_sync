@@ -1,2 +1,1 @@
-c3640757871dd62e654ff4a22471e1462680fc98
-2026-11-13: docs synced to HEAD plus uncommitted work (profiles, AT+PROFILE, cleanup of inherited ST AT commands and unused functions, live_config -> eeprom_vars). Not tested on hardware.
+13333072574ae53b84987978540a853666a1a214: docs synced to HEAD plus the uncommitted working-tree changes of 2026-12-08 (design v4, CubeMX rule dropped, NVM store/restore callbacks call lw_nvm_write/read only); no newer commit.
