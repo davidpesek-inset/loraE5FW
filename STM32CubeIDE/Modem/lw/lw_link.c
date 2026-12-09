@@ -19,13 +19,22 @@
 #include "lw_link.h"
 
 #define LW_TX_BUFFER_SIZE   242U        /**< LoRaWAN maximum application payload [bytes]. */
+/** FCnt reserve step: S = next counter + LW_FCNT_RESERVE, written when next + 1 >= S (one EEPROM
+    write per 5 uplinks, after a power cut 1..6 counters are skipped). */
+#define LW_FCNT_RESERVE     6U
 
 /** Payload of the uplink sent by lw_send(): the stack keeps a pointer to it (TxParams.AppData). */
 static uint8_t lw_tx_buffer[LW_TX_BUFFER_SIZE];
 /** Application data of the uplink sent by lw_send() (port, size, #lw_tx_buffer). */
 static LmHandlerAppData_t lw_tx_data = { 0, 0, lw_tx_buffer };
-/** lw_send() uplink in progress, finished in lw_tx_done() (OnTxData). */
+/** lw_send() uplink in progress: from lw_send() until lw_tx_finish() reports its end (Done). */
 static bool lw_tx_active = false;
+/** The lw_send() uplink has ended (lw_tx_done()), its result waits for lw_tx_finish(). */
+static bool lw_tx_report_pending = false;
+/** Result of the ended lw_send() uplink, reported by lw_tx_finish(). */
+static LW_TxResult_t lw_tx_result;
+/** FCnt reserve S (EEPROM EE_VA_FCNT_RESERVE): no uplink has used a counter >= S. 0 = none. */
+static uint32_t fcnt_reserve = 0U;
 /** The uplink in progress is confirmed. */
 static bool lw_tx_confirmed = false;
 /** NbTrans (AT+REPT) replaced by the retry count during a confirmed uplink, restored in lw_tx_done().
@@ -94,22 +103,21 @@ LW_Status_t lw_send(uint8_t port, const uint8_t *data, uint8_t size, bool confir
 		DEBUG_PRINTF("LoRaMac busy, cannot send\r\n");
 		return LW_BUSY_ERROR;
 	}
-	/* Not activated: with a profile only the boot activates (auto_init_run()). Without a profile
-	   (AT-commands-only setup) the first send activates, so LmHandlerSend() never starts its own join */
+	/* Not activated (AT+MODE=LWABP or the profile apply at boot activates): refused, so LmHandlerSend()
+	   never starts its own join */
 	if (!lw_is_activated()){
-		if (dev_state.init_phase != INIT_PHASE_NONE){
-			DEBUG_PRINTF("Not activated, cannot send\r\n");
-			return LW_NOT_JOINED;
-		}
-		if (lw_activate() != LW_OK){
-			return LW_NOT_JOINED;
-		}
+		DEBUG_PRINTF("Not activated, cannot send\r\n");
+		return LW_NOT_JOINED;
 	}
 	/* LmHandlerSend() would send an empty frame instead of a too long payload */
 	if (LoRaMacQueryTxPossible(size, &txInfo) != LORAMAC_STATUS_OK){
 		DEBUG_PRINTF("Payload %u B too long, max %u B\r\n", (unsigned int)size,
 				(unsigned int)txInfo.MaxPossibleApplicationDataSize);
 		return LW_LENGTH_ERROR;
+	}
+	/* Before the NbTrans swap: the counter of this uplink must stay below the reserve (power cut) */
+	if (lw_fcnt_reserve() != LW_OK){
+		return LW_ERROR;
 	}
 	if (size > 0U){
 		memcpy(lw_tx_buffer, data, size);
@@ -179,12 +187,14 @@ bool lw_tx_in_progress(void){
 void lw_tx_abort(void){
 	MibRequestConfirm_t mib;
 
-	if (lw_tx_active && lw_tx_confirmed){
+	/* After lw_tx_done() NbTrans is already back */
+	if (lw_tx_active && lw_tx_confirmed && !lw_tx_report_pending){
 		mib.Type = MIB_CHANNELS_NB_TRANS;
 		mib.Param.ChannelsNbTrans = lw_tx_saved_nbtrans;
 		LoRaMacMibSetRequestConfirm(&mib);
 	}
 	lw_tx_active = false;
+	lw_tx_report_pending = false;
 }
 
 void lw_tx_done(LmHandlerTxParams_t *params){
@@ -192,10 +202,10 @@ void lw_tx_done(LmHandlerTxParams_t *params){
 	LW_TxResult_t result;
 	bool confirmed = lw_tx_confirmed;
 
-	if ((params == NULL) || !lw_tx_active || (params->IsMcpsConfirm == 0U)){
+	/* lw_tx_active stays set until lw_tx_finish(): lw_send() stays busy until Done */
+	if ((params == NULL) || !lw_tx_active || lw_tx_report_pending || (params->IsMcpsConfirm == 0U)){
 		return;
 	}
-	lw_tx_active = false;
 
 	if (confirmed){
 		mib.Type = MIB_CHANNELS_NB_TRANS;
@@ -213,9 +223,71 @@ void lw_tx_done(LmHandlerTxParams_t *params){
 	}
 	DEBUG_PRINTF("Uplink finished: %s\r\n", (result == LW_TX_ACK) ? "ACK" : (result == LW_TX_NO_ACK) ? "no ACK" :
 			(result == LW_TX_ERROR) ? "error" : "done");
+	lw_tx_result = result;
+	lw_tx_report_pending = true;
+}
 
-	if (lw_tx_done_cb != NULL){
-		lw_tx_done_cb(result, confirmed);
+void lw_tx_finish(void){
+	bool report = lw_tx_report_pending;
+
+	/* Only for the lw_send() uplink that ended: a task posted by an uplink of the stack itself must not
+	   end a newer lw_send() uplink. Cleared before the check: lw_nvm_store() refuses during an uplink */
+	if (report){
+		lw_tx_active = false;
+	}
+	lw_nvm_check();                  /* network changes stored before Done */
+	if (report){
+		lw_tx_report_pending = false;
+		if (lw_tx_done_cb != NULL){
+			lw_tx_done_cb(lw_tx_result, lw_tx_confirmed);
+		}
+	}
+}
+
+/** Writes the FCnt reserve @p s to the EEPROM and its RAM copy. */
+static LW_Status_t fcnt_reserve_write(uint32_t s){
+	if (ee_write(EE_VA_FCNT_RESERVE, s) != EE_OK){
+		DEBUG_PRINTF("FCnt reserve not written\r\n");
+		return LW_ERROR;
+	}
+	fcnt_reserve = s;
+	return LW_OK;
+}
+
+LW_Status_t lw_fcnt_reserve(void){
+	LoRaMacNvmData_t *nvm;
+	uint32_t next;
+
+	if (lw_nvm_get(&nvm) != LW_OK){
+		return LW_ERROR;
+	}
+	next = nvm->Crypto.FCntList.FCntUp + 1U;   /* FCntUp = last used counter */
+	if ((fcnt_reserve != 0U) && ((next + 1U) < fcnt_reserve)){
+		return LW_OK;
+	}
+	return fcnt_reserve_write(next + LW_FCNT_RESERVE);
+}
+
+LW_Status_t lw_fcnt_reserve_reset(uint32_t next){
+	return fcnt_reserve_write(next + LW_FCNT_RESERVE);
+}
+
+void lw_fcnt_boot(void){
+	LoRaMacNvmData_t *nvm;
+	uint32_t s = 0U;
+
+	if ((EE_ReadVariable32bits(EE_VA_FCNT_RESERVE, &s) != EE_OK) || (s == 0U)){
+		fcnt_reserve = 0U;
+		return;
+	}
+	fcnt_reserve = s;
+	if (lw_nvm_get(&nvm) != LW_OK){
+		return;
+	}
+	/* The restored context may be older than the last uplink (power cut, RAM copy): continue from S */
+	if ((nvm->Crypto.FCntList.FCntUp + 1U) < s){
+		nvm->Crypto.FCntList.FCntUp = s - 1U;
+		DEBUG_PRINTF("Next uplink counter %u (FCnt reserve)\r\n", (unsigned int)s);
 	}
 }
 

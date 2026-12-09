@@ -93,9 +93,6 @@ extern "C" {
 void LoRaWAN_Init(void);
 
 /* USER CODE BEGIN EFP */
-/* ABP activation request (LmHandlerJoin(), forceRejoin = true), only if not activated yet.
-   Use lw_activate(): it also waits for the join confirm */
-void LoRaWAN_StartAbp(void);
 /* Re-runs LmHandlerConfigure() and lw_boot_apply() (TEST -> LWABP) */
 void LoRaWAN_Reconfigure(void);
 /* USER CODE END EFP */

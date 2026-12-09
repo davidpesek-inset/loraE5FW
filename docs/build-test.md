@@ -17,7 +17,7 @@
 ## Test builds (agents)
 - Never build into the project `Debug/` folder; use a scratch directory.
 - Compile each object listed in `Debug/objects.list` with the flags from the matching
-  `Debug/**/subdir.mk`, run from inside `Debug/` (include paths are `../...`). Link with the command in
+  `Debug/**/subdir.mk`, run from inside `Debug/` (include paths are `../...`; the IDE regenerates the `Debug/` makefiles after a project refresh, so a changed source layout shows up there only after that). Link with the command in
   `Debug/makefile`. Strip `\r` when reading `objects.list` (CRLF).
 
 ## Documentation build

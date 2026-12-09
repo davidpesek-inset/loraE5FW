@@ -1,9 +1,9 @@
 # Boot sequence
 
 The path through the boot is decided by `init_phase` (`EE_VA_INIT_PHASE`, VA 1) in EEPROM
-([eeprom_wrapper.h](../STM32CubeIDE/LoRaWAN/App/eeprom_wrapper.h)). The profile the modem is configured with is
+([eeprom_wrapper.h](../STM32CubeIDE/Modem/config/eeprom_wrapper.h)). The profile the modem is configured with is
 stored as profile ID (`EE_VA_PROFILE_ID`, VA 15). Both are copied to `dev_state`
-([init_config.h](../STM32CubeIDE/LoRaWAN/App/init_config.h)) by `eeprom_vars_init()`.
+([init_config.h](../STM32CubeIDE/Modem/config/init_config.h)) by `eeprom_vars_init()`.
 
 | `init_phase` | Meaning |
 |---|---|
@@ -20,19 +20,19 @@ At boot EEPROM is written only by the profile apply (`init_phase` = DONE); other
 | # | Step | Where |
 |---|---|---|
 | 1 | HAL, system clock | [main.c](../STM32CubeIDE/Core/Src/main.c) → `main()` |
-| 2 | EEPROM emulation init (`Error_Handler()` on failure), then `eeprom_vars_init()` (read only): profile ID (valid if below `PROFILE_COUNT`), `init_phase` (only with a valid ID), `eeprom_vars` = the EE part of the stored profile (`PROFILE_DEFAULT` if none; RAM only), then the stored EE variables overlay it, also when not configured (a missing variable keeps the profile value) | `main()` (USER CODE SysInit) → `EE_Init()`, [eeprom_wrapper.c](../STM32CubeIDE/LoRaWAN/App/eeprom_wrapper.c) → `eeprom_vars_init()` |
+| 2 | EEPROM emulation init `eeprom_init()`: `EE_Init(EE_FORCED_ERASE)`; on failure `EE_Format(EE_FORCED_ERASE)` and `EE_Init()` again (all settings lost, the modem is not configured). The returned `EE_Status` is ignored: it never stops the boot and nothing is printed. If the retry fails too, the EEPROM is used as usual with undefined results (reads fail or give no data and the default profile values stay; writes fail, so no profile apply, no NVM store and no uplink, see [known-issues.md](known-issues.md)). Then `eeprom_vars_init()` (read only): profile ID (valid if below `PROFILE_COUNT`), `init_phase` (only with a valid ID), `eeprom_vars` = the EE part of the stored profile (`PROFILE_DEFAULT` if none; RAM only), then the stored EE variables overlay it, also when not configured (a missing variable keeps the profile value) | `main()` (USER CODE SysInit) → `eeprom_init()`, [eeprom_wrapper.c](../STM32CubeIDE/Modem/config/eeprom_wrapper.c) → `eeprom_vars_init()` |
 | 3 | GPIO, then UTIL_TIMER + RTC, debug pins, trace / UART (baud from `eeprom_vars`), measurements, low power manager; trace level OFF | `MX_GPIO_Init()`, [app_lorawan.c](../STM32CubeIDE/LoRaWAN/App/app_lorawan.c) → `MX_LoRaWAN_Init()` → `SystemApp_Init()` ([sys_app.c](../STM32CubeIDE/Core/Src/sys_app.c)) |
-| 4 | LoRaWAN stack init: sequencer tasks, `LmHandlerInit()`, `LmHandlerConfigure()` (NVM context restore: the stack's RAM copy first, flash page otherwise; DC / NET / DR defaults), AT callbacks, `LoRaMacStart()` if the MAC is still stopped (LWABP = MAC running) | [lora_app.c](../STM32CubeIDE/LoRaWAN/App/lora_app.c) → `LoRaWAN_Init()` |
+| 4 | LoRaWAN stack init: `FLASH_IF_Init()`, `lw_nvm_page_init()` (current NVM page from EEPROM VA 114), sequencer tasks, `LmHandlerInit()`, `LmHandlerConfigure()` (NVM context restore: the stack's RAM copy first, the current flash page otherwise; DC / NET / DR defaults), `lw_fcnt_boot()` (uplink counter continues from the FCnt reserve, see [persistence.md](persistence.md)), the end-of-uplink task `lw_tx_finish()`, AT callbacks, `LoRaMacStart()` if the MAC is still stopped (LWABP = MAC running) | [lora_app.c](../STM32CubeIDE/LoRaWAN/App/lora_app.c) → `LoRaWAN_Init()` |
 | 5 | `dev_log_set(VLEVEL_H)` if `DEBUGGING == 1` (`sys_conf.h`), so the `DEBUG_PRINTF` lines are visible | `main()` (USER CODE 2) |
 | 6 | IWDG, if `eeprom_vars.wdt == 1` | `main()` → `MX_IWDG_Init()` |
-| 7 | Boot autoconfiguration, see below | [auto_init.c](../STM32CubeIDE/LoRaWAN/App/auto_init.c) → `auto_init_run()` |
+| 7 | Boot autoconfiguration, see below | [auto_init.c](../STM32CubeIDE/Modem/config/auto_init.c) → `auto_init_run()` |
 | 8 | Main loop: `MX_LoRaWAN_Process()` → `UTIL_SEQ_Run()` | `main()` |
 
 ## Step 7: `auto_init_run()`
 
 The device identity (AppSKey, NwkSKey, DevAddr) is not set at boot and the region is the compile-time
 `ACTIVE_REGION` (EU868, [lora_app.h](../STM32CubeIDE/LoRaWAN/App/lora_app.h)). Keys and DevAddr come from the NVM
-context restored in step 4.
+context restored in step 4. After every boot the next uplink counter is at least the FCnt reserve S, so it skips up to 6 values (not only after a power cut).
 
 1. **`lw_boot_apply()`** (always, first): DR, DC, NET from `eeprom_vars` into the stack (`LmHandlerConfigure()` resets
    them); no EEPROM write. Before any activation, so that the ABP activation takes the EEPROM DR as its default DR.
@@ -45,15 +45,16 @@ context restored in step 4.
    - `lw_nvm_store_all()` (one write of the whole context, the activation included), then `init_phase = INIT_PHASE_DONE` in EEPROM.
    The first failing step returns; `init_phase` is not changed, so the apply is repeated at the next boot.
    Then `profile_report()` prints `+PROFILE: <n>, DONE` or `+PROFILE: <n>, PENDING` (the host waits for it after `AT+PROFILE`).
-   This is the only unsolicited line at boot: a boot without an apply prints nothing (Seeed rule).
+   This is the only unsolicited line at a normal boot: a boot without an apply prints nothing (Seeed rule). The result of the EEPROM init is not reported.
 3. **`INIT_PHASE_NONE`** (no profile): nothing is applied or activated, only a debug log; the modem waits for AT commands (`AT+PROFILE`).
    **`INIT_PHASE_DONE` and activated:** debug log only; the restored context is used as it is.
 4. **Context from the RAM copy** (`lw_ctx_from_ram()`: watchdog reset, or `dev_reset()` could not store) and no successful apply:
    `lw_nvm_store_all()`, because flash may be older.
 
-- Only the boot activates a configured module: with `init_phase` FIRST / DONE `lw_send()` returns `LW_NOT_JOINED` ("Please join network first")
-  and `AT+MODE=LWABP` does not activate while the module is not activated. In `INIT_PHASE_NONE` `AT+MODE=LWABP` and the first send
-  activate (`lw_activate()`).
+- Activation outside the boot: only `AT+MODE=LWABP` (`lw_mode_set(0)` → `lw_activate()`, no-op when activated), with or without a profile.
+  `lw_send()` never activates: not activated → `LW_NOT_JOINED` ("Please join network first"). In the AT-only setup (`INIT_PHASE_NONE`)
+  the host sends `AT+MODE=LWABP` before the first `AT+MSGHEX`. Activating before the boot apply is harmless: `profile_apply()` calls
+  `lw_activate()` first. The lw layer does not read `dev_state` / `init_phase`.
 - The EEPROM part of the profile has no apply step: `eeprom_profile_write()` stores it and the code reads
   `eeprom_vars`. CT is therefore already set when the channels are set (`lw_ch_set()` accepts out-of-band
   frequencies only with CT OFF). UART baud and WDT take effect after a reset.
@@ -85,9 +86,9 @@ A module with a lost NVM context and phase FIRST / DONE is activated by the appl
 
 ```mermaid
 flowchart TD
-  A["HAL, clock<br/>main()"] --> B["EE_Init()<br/>eeprom_vars_init() (read only)"]
+  A["HAL, clock<br/>main()"] --> B["eeprom_init()<br/>eeprom_vars_init() (read only)"]
   B --> F["GPIO, timer, RTC, trace / UART, LPM<br/>MX_LoRaWAN_Init()"]
-  F --> G["Stack init + NVM context restore<br/>(RAM copy, else flash)<br/>LoRaWAN_Init()"]
+  F --> G["NVM page index, stack init + NVM context restore<br/>(RAM copy, else current page), FCnt reserve<br/>LoRaWAN_Init()"]
   G --> H["IWDG if wdt == 1"]
   H --> J["auto_init_run(): lw_boot_apply()<br/>DR, DC, NET from EEPROM"]
   J --> I{"init_phase"}

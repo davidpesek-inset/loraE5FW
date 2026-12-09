@@ -18,6 +18,7 @@
 #include "test_rf.h"
 #include "flash_if.h"
 #include "stm32_timer.h"
+#include "LoRaMacClassB.h"       /* LoRaMacClassBResumeBeaconing() */
 
 #include "lw_core.h"
 #include "lw_link.h"
@@ -27,6 +28,12 @@
 
 /** lw_nvm_changed() does not store (lw_nvm_defer()). */
 static bool nvm_defer = false;
+/* The context size is fixed at build time (LoRaWAN version, region version, Class B, middleware update).
+   If it outgrew a page, a store to page A would overwrite page B */
+_Static_assert(sizeof(LoRaMacNvmData_t) <= LW_NVM_PAGE_SIZE, "NVM context larger than one flash page");
+
+/** Current NVM page: 0 = LW_NVM_PAGE_A, 1 = LW_NVM_PAGE_B (lw_nvm_page_init()). */
+static uint32_t nvm_page = 0U;
 /** Result of the last flash write in lw_nvm_write(). */
 static bool nvm_write_ok = true;
 /** lw_nvm_read() was called by the last LmHandlerConfigure(). */
@@ -61,6 +68,9 @@ LW_Status_t lw_nvm_store(void){
 
 	nvm_write_ok = true;
 	ret = LmHandlerNvmDataStore();     /* halts LoRaMac, stores, restarts it */
+	/* The halt stops Class B beaconing (also when nothing was stored) and LoRaMacStart() does not resume
+	   it (the stack resumes only after the next uplink). No-op unless beaconing was halted */
+	LoRaMacClassBResumeBeaconing();
 	if (ret == LORAMAC_HANDLER_NVM_DATA_UP_TO_DATE){
 		DEBUG_PRINTF("NVM context not changed, nothing to store\r\n");
 		return LW_OK;
@@ -91,17 +101,68 @@ void lw_nvm_defer(bool defer){
 	nvm_defer = defer;
 }
 
+/** Flash address of NVM page @p page (0 = A, 1 = B). */
+static void *nvm_page_addr(uint32_t page){
+	return (page != 0U) ? LW_NVM_PAGE_B : LW_NVM_PAGE_A;
+}
+
 void lw_nvm_write(const void *nvm, uint32_t nvm_size){
-	/* FLASH_IF_Write() reads the page, erases it, programs and verifies it */
-	nvm_write_ok = (FLASH_IF_Write(LW_NVM_ADDR, nvm, nvm_size) == FLASH_IF_OK);
-	if (!nvm_write_ok){
+	uint32_t other = nvm_page ^ 1U;
+
+	nvm_write_ok = false;
+	/* The other page: the current one stays complete until the switch below (power cut).
+	   FLASH_IF_Write() reads the page, erases it, programs and verifies it */
+	if (FLASH_IF_Write(nvm_page_addr(other), nvm, nvm_size) != FLASH_IF_OK){
 		DEBUG_PRINTF("NVM context flash write failed\r\n");
+		return;
 	}
+	if (ee_write(EE_VA_NVM_PAGE, other) != EE_OK){
+		/* ee_write() can fail after the value was written (EE_CleanUp()): follow the EEPROM */
+		DEBUG_PRINTF("NVM page switch failed\r\n");
+		lw_nvm_page_init();
+		return;
+	}
+	nvm_page = other;
+	nvm_write_ok = true;
 }
 
 void lw_nvm_read(void *nvm, uint32_t nvm_size){
 	nvm_read_called = true;
-	(void)FLASH_IF_Read(nvm, LW_NVM_ADDR, nvm_size);
+	(void)FLASH_IF_Read(nvm, nvm_page_addr(nvm_page), nvm_size);
+}
+
+void lw_nvm_page_init(void){
+	uint32_t page = 0U;
+
+	/* Missing (never switched, or EEPROM lost) = page A */
+	nvm_page = ((EE_ReadVariable32bits(EE_VA_NVM_PAGE, &page) == EE_OK) && (page == 1U)) ? 1U : 0U;
+}
+
+const LoRaMacNvmData_t *lw_nvm_stored(void){
+	return (const LoRaMacNvmData_t *)nvm_page_addr(nvm_page);
+}
+
+void lw_nvm_check(void){
+	LoRaMacNvmData_t *nvm;
+	const LoRaMacNvmData_t *stored;
+
+	/* TEST, or an uplink started meanwhile (e.g. the stack's own empty frame after a confirmed downlink):
+	   its end checks again */
+	if ((lw_mode_get() != 0U) || LoRaMacIsBusy() || lw_tx_in_progress()){
+		return;
+	}
+	if (lw_nvm_get(&nvm) != LW_OK){
+		return;
+	}
+	stored = lw_nvm_stored();
+	/* Configuration only: the other groups (FCnt, runtime state) change at every uplink */
+	if ((nvm->MacGroup2.Crc32 == stored->MacGroup2.Crc32) &&
+		(nvm->RegionGroup2.Crc32 == stored->RegionGroup2.Crc32) &&
+		(nvm->MacGroup1.ChannelsTxPower == stored->MacGroup1.ChannelsTxPower)){
+		return;
+	}
+	DEBUG_PRINTF("NVM configuration changed, storing\r\n");
+	(void)lw_nvm_store();
 }
 
 bool lw_ctx_from_ram(void){
@@ -152,7 +213,10 @@ LW_Status_t lw_activate(void){
 	}
 	DEBUG_PRINTF("Activating ABP\r\n");
 	join_confirmed = false;
-	LoRaWAN_StartAbp();
+	/* forceRejoin = true: with false LmHandlerJoin() skips the join request when a context was restored
+	   (CtxRestoreDone, e.g. from the RAM copy) but is not activated. The ABP join does not reset FCnt or
+	   the MAC parameters */
+	LmHandlerJoin(ACTIVATION_TYPE_ABP, true);
 	/* The confirm comes from LoRaMacProcess() after the 10 ms ABP pending timer. LoRaMacIsBusy() turns
 	   false already in the timer IRQ, before the confirm (and its default class request) is processed */
 	start = UTIL_TIMER_GetCurrentTime();
@@ -178,13 +242,8 @@ LW_Status_t lw_mode_set(uint8_t mode){
 		if (LoRaMacIsStopped()){
 			LoRaMacStart();     /* LoRaMac running = LWABP */
 		}
-		/* With a profile only the boot activates (auto_init_run()) */
-		if (dev_state.init_phase == INIT_PHASE_NONE){
-			return lw_activate();
-		}
-		if (!lw_is_activated()){
-			DEBUG_PRINTF("Not activated: the profile is applied at the next boot\r\n");
-		}
+		/* Also with a profile: the profile apply at boot activates first too (no-op when activated) */
+		return lw_activate();
 	}
 	else if (mode == 1U){
 		if (lw_mode_get() == 0U){

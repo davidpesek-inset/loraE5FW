@@ -85,13 +85,9 @@ int main(void)
   SystemClock_Config();
 
   /* USER CODE BEGIN SysInit */
-  /* EEPROM before MX_LoRaWAN_Init(): the UART baud rate comes from eeprom_vars */
-  HAL_FLASH_Unlock();
-  if (EE_Init(EE_FORCED_ERASE) != EE_OK)
-  {
-    Error_Handler();
-  }
-  HAL_FLASH_Lock();
+  /* EEPROM before MX_LoRaWAN_Init(): the UART baud rate comes from eeprom_vars. A failure does not stop
+     the modem (erase and retry) */
+  (void)eeprom_init();
   eeprom_vars_init();
   /* USER CODE END SysInit */
 

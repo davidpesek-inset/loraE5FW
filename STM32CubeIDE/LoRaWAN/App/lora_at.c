@@ -156,7 +156,9 @@ void AT_event_join(LmHandlerJoinParams_t *params)
 void AT_event_receive(LmHandlerAppData_t *appData, LmHandlerRxParams_t *params)
 {
   /* USER CODE BEGIN AT_event_receive_1 */
-  //return;   /* Seeed emulation: no +EVT lines (they came after +CMSGHEX: Done, breaking get_modem_answer()) */
+  /* Seeed emulation: "return;" here prints no +EVT lines. It was needed while they came after
+     +CMSGHEX: Done (breaking get_modem_answer()); Done is now printed after them by lw_tx_finish() */
+  //return;
   /* USER CODE END AT_event_receive_1 */
   const char *slotStrings[] = { "1", "2", "C", "C_MC", "P", "P_MC" };
   uint8_t ReceivedDataSize = 0;
@@ -208,7 +210,7 @@ void AT_event_confirm(LmHandlerTxParams_t *params)
 {
   /* USER CODE BEGIN AT_event_confirm_1 */
   /* Seeed emulation: no +EVT:SEND_CONFIRMED. The AT+MSGHEX/CMSGHEX end comes through
-     lw_tx_done() -> AT_msghex_result() */
+     lw_tx_finish() -> AT_msghex_result() */
   return;
   /* USER CODE END AT_event_confirm_1 */
   if ((params != NULL) && (params->MsgType == LORAMAC_HANDLER_CONFIRMED_MSG) && (params->AckReceived != 0))
@@ -1538,7 +1540,7 @@ ATEerror_t AT_id_set(const char *param){
 }
 
 /* AT+MSGHEX / AT+CMSGHEX uplink in progress: "MSGHEX" | "CMSGHEX", NULL = none.
-   Finished in AT_msghex_result() (OnTxData -> lw_tx_done() -> callback). An uplink sent by
+   Finished in AT_msghex_result() (OnTxData -> task lw_tx_finish() -> callback). An uplink sent by
    lw_send() from other code leaves it NULL: no AT output for it */
 static const char *msghex_name = NULL;
 /* Parsed payload, copied by lw_send() */
@@ -1564,7 +1566,7 @@ static ATEerror_t AT_msghex_send(const char *param, bool confirmed){
 
 	/* Refused before sending: no Start */
 	switch (ret){
-	case LW_ERROR:                      /* TEST mode: LoRaMac stopped */
+	case LW_ERROR:                      /* TEST mode (LoRaMac stopped), or the FCnt reserve not written */
 		return AT_ERROR;
 	case LW_PARAM_ERROR:
 		return AT_PARAM_ERROR;
@@ -1610,8 +1612,9 @@ ATEerror_t AT_cmsghex_set(const char *param){
 	return AT_msghex_send(param, true);
 }
 
-/* lw_tx_done() callback (registered in LoRaWAN_Init): the uplink, including all NbTrans repetitions,
-   is finished. Prints only for an uplink started by AT+MSGHEX / AT+CMSGHEX */
+/* lw_tx_done callback (registered in LoRaWAN_Init), called by lw_tx_finish(): the uplink, including all
+   NbTrans repetitions, is finished, its downlink lines are printed and network changes are stored.
+   Prints only for an uplink started by AT+MSGHEX / AT+CMSGHEX */
 void AT_msghex_result(LW_TxResult_t result, bool confirmed){
 	(void)confirmed;
 

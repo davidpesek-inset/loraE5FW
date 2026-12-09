@@ -14,7 +14,9 @@ Goals in detail: [docs/vision.md](docs/vision.md).
 
 ## Paths
 - `STM32CubeIDE/`: firmware project (the git repo root is the project root).
-  App code in `LoRaWAN/App/`, CubeMX code in `Core/`, middleware in `Libs/`.
+  Our code in `Modem/`: `lw/` (LoRaWAN API over the stack), `config/` (profiles, boot, EEPROM),
+  `device/`, `debug/`. ST example application in `LoRaWAN/App/` (AT layer, `lora_app.c`),
+  CubeMX code in `Core/`, middleware in `Libs/`.
 - `docs/`: project documentation, index [docs/README.md](docs/README.md). API reference: Doxygen in
   the headers.
 - `lorae5_setup.ps1`: reference AT configuration script.

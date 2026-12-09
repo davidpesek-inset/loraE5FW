@@ -10,7 +10,7 @@ The handlers are thin: the real work is done by plain C functions in `lw_*` / `d
 ## Interface
 
 - **UART:** USART1, 8N1, no flow control. Baud rate from EEPROM (`AT+UART=BR`), **default 9600**
-  ([init_config.c](../STM32CubeIDE/LoRaWAN/App/init_config.c) default profile; `USART_BAUDRATE` 115200 in
+  ([init_config.c](../STM32CubeIDE/Modem/config/init_config.c) default profile; `USART_BAUDRATE` 115200 in
   [main.h](../STM32CubeIDE/Core/Inc/main.h) is only the initial value that [usart.c](../STM32CubeIDE/Core/Src/usart.c)
   replaces from EEPROM at init).
 - **Input:** a line ends with `\r` or `\n` (`\r\n` is fine, empty lines are ignored). Max 539 characters
@@ -53,22 +53,25 @@ The handlers are thin: the real work is done by plain C functions in `lw_*` / `d
 |---|---|---|
 | `+EVT:<port>:<len hex2>:<HEX>` | `AT_event_receive()` | downlink with payload (`<port>` decimal) |
 | `+EVT:RX_<slot>, PORT <p>, DR <d>, RSSI <r>, SNR <s>[, DMODM <m>, GWN <n>]` | `AT_event_receive()` | every RX event with a valid slot (1, 2, C, C_MC, P, P_MC); DMODM/GWN only after a link check |
-| `+MSGHEX: ...` / `+CMSGHEX: ...` | `AT_msghex_result()` | end of an uplink started by `AT+MSGHEX/CMSGHEX` |
+| `+MSGHEX: ...` / `+CMSGHEX: ...` | `AT_msghex_result()` | end of an uplink started by `AT+MSGHEX/CMSGHEX`. Printed from the `lw_tx_finish()` task, after the `+EVT` lines of the downlink of that uplink: `Done` means sent and saved (network changes stored) |
 | `+TEST: RX "<HEX>"` | `TST_RxPrint()` in [test_rf.c](../STM32CubeIDE/LoRaWAN/App/test_rf.c) | packet received after `AT+TEST=RXLRPKT` |
-| `+PROFILE: <n>, DONE\|PENDING` | `profile_report()` in [auto_init.c](../STM32CubeIDE/LoRaWAN/App/auto_init.c) | only at a boot that applies a profile (after `AT+PROFILE`, or `init_phase` DONE and not activated). A plain reset prints nothing |
+| `+PROFILE: <n>, DONE\|PENDING` | `profile_report()` in [auto_init.c](../STM32CubeIDE/Modem/config/auto_init.c) | only at a boot that applies a profile (after `AT+PROFILE`, or `init_phase` DONE and not activated). A plain reset prints nothing |
+
+No other unsolicited output at boot (Seeed rule): the result of the EEPROM init is not reported ([boot.md](boot.md)).
 
 The other `AT_event_*` (`join`, `confirm`, `ClassUpdate`, `Beacon`) return immediately: no `+EVT` lines
 (they broke the ESP driver's `get_modem_answer()`). `AT_event_OnNvmDataChange()` logs only at `AT+LOG=DEBUG`.
 `AT_event_receive()` is registered as the RX callback (`lw_set_rx_callback()` in
 [lora_app.c](../STM32CubeIDE/LoRaWAN/App/lora_app.c) `LoRaWAN_Init()`) and runs from the `LmHandlerProcess` task.
+Order of an uplink cycle: `+EVT` lines of the downlink first, then `+MSGHEX: Done` / `+CMSGHEX: ACK Received`, `Done` (the host driver must accept it).
 
 ### Persistence legend
 
-- **EEPROM** - `eeprom_vars` ([init_config.h](../STM32CubeIDE/LoRaWAN/App/init_config.h)) and its EEPROM variables
-  ([eeprom_wrapper.c](../STM32CubeIDE/LoRaWAN/App/eeprom_wrapper.c)), written at once.
+- **EEPROM** - `eeprom_vars` ([init_config.h](../STM32CubeIDE/Modem/config/init_config.h)) and its EEPROM variables
+  ([eeprom_wrapper.c](../STM32CubeIDE/Modem/config/eeprom_wrapper.c)), written at once.
 - **EEPROM only** (`AT+DR`, `AT+LW=DC`, `AT+LW=NET`) - also applied to the stack at once; no NVM store.
 - **NVM** - LoRaWAN stack context: the setter changes it in RAM and stores it to flash at once (`lw_nvm_changed()` → `lw_nvm_store()`,
-  [lw_core.c](../STM32CubeIDE/LoRaWAN/App/lw_core.c)), also for an unchanged value; a failed store gives the setter's error (the value stays in RAM).
+  [lw_core.c](../STM32CubeIDE/Modem/lw/lw_core.c)), also for an unchanged value; a failed store gives the setter's error (the value stays in RAM).
   Not in TEST mode: the value is applied in RAM, the command answers `AT_ERROR` and the change is lost when leaving TEST. Also stored by `AT+RESET`,
   `AT+PROFILE`, `AT+WDT` change (`dev_reset()`). Details: [persistence.md](persistence.md).
 - **RAM** - lost at reset.
@@ -79,7 +82,7 @@ The other `AT_event_*` (`join`, `confirm`, `ClassUpdate`, `Beacon`) return immed
 |---|---|---|---|---|
 | `AT` | `+AT: OK` | `AT_run()` | - | |
 | `AT+VER?` | 5 bare lines: `APPLICATION_VERSION: Vx.y.z`, `MW_LORAWAN_VERSION:`, `MW_RADIO_VERSION:`, `L2_SPEC_VERSION:`, `RP_SPEC_VERSION:` | `AT_version_get()` | - | `AT+VER` without `?` -> `AT_ERROR`. Not Seeed format |
-| `AT+RESET` | `+RESET: OK`, then reset | `AT_reset()` -> [dev_system.c](../STM32CubeIDE/LoRaWAN/App/dev_system.c) `dev_reset()` | NVM (`lw_nvm_save_for_reset()`) | waits for the UART output, then `NVIC_SystemReset()` |
+| `AT+RESET` | `+RESET: OK`, then reset | `AT_reset()` -> [dev_system.c](../STM32CubeIDE/Modem/device/dev_system.c) `dev_reset()` | NVM (`lw_nvm_save_for_reset()`) | waits for the UART output, then `NVIC_SystemReset()` |
 | `AT+WDT` / `AT+WDT?` | `+WDT: ON\|OFF` | `AT_wdt_get()` | EEPROM `wdt` | default ON |
 | `AT+WDT=ON\|OFF` | `+WDT: ON\|OFF` | `AT_wdt_set()` -> `dev_wdt_set()` | EEPROM `wdt` | a **change** triggers `dev_reset()` after the answer (IWDG is started at boot); same value: no reset. Else `AT_PARAM_ERROR` |
 | `AT+LOG=QUIET\|DEBUG` | `+LOG: QUIET\|DEBUG` | `AT_log_set()` -> `dev_log_set()` | RAM | QUIET = `VLEVEL_OFF`, DEBUG = `VLEVEL_H`. DEBUG prints an extra log line `LOG is debug` after the answer. No query |
@@ -102,7 +105,7 @@ Setters of the LoRaWAN stack work only with a stack that is not busy (`LoRaMacIs
 
 | Command | Forms and response | C function | Persistence | Notes |
 |---|---|---|---|---|
-| `AT+DR=<0..5>` | `+DR: EU868 DR<n>  SF<12-n> BW125K` (two spaces before `BW125K` for n > 2, one for n <= 2) | `AT_DataRate_set()` -> [lw_config.c](../STM32CubeIDE/LoRaWAN/App/lw_config.c) `lw_dr_set()` | EEPROM `dr` | other values `AT_PARAM_ERROR`; ADR is switched off just for the call. EEPROM `dr` is re-applied at every boot by `auto_init_run()` (`lw_boot_apply()`) in [auto_init.c](../STM32CubeIDE/LoRaWAN/App/auto_init.c) and after TEST -> LWABP |
+| `AT+DR=<0..5>` | `+DR: EU868 DR<n>  SF<12-n> BW125K` (two spaces before `BW125K` for n > 2, one for n <= 2) | `AT_DataRate_set()` -> [lw_config.c](../STM32CubeIDE/Modem/lw/lw_config.c) `lw_dr_set()` | EEPROM `dr` | other values `AT_PARAM_ERROR`; ADR is switched off just for the call. EEPROM `dr` is re-applied at every boot by `auto_init_run()` (`lw_boot_apply()`) in [auto_init.c](../STM32CubeIDE/Modem/config/auto_init.c) and after TEST -> LWABP |
 | `AT+DR=EU868` | `+DR: EU868` | `AT_DataRate_set()` -> `lw_region_set()` | - | region is fixed (EU868), only checked; `AT_ERROR` once a session is active (also after a boot with a restored ABP context) |
 | `AT+DR?` | bare DR number | `AT_DataRate_get()` | - | |
 | `AT+CH=<ch>,<MHz>,DR<min>,DR<max>` | `+CH: <ch>,<Hz>,DR<min>:DR<max>` | `AT_ch_set()` -> `lw_ch_set()` | NVM | ch 0..15, MHz with up to 6 decimals, DR<max> <= 7, min <= max, else `AT_PARAM_ERROR` (syntax). Enables the channel, sets the duty cycle band. Frequency outside the EU868 sub-bands: refused with `AT+LW=CT,ON`, accepted with CT OFF (default) if within 150..960 MHz. Out-of-range frequency gives `AT_PARAM_ERROR`, busy stack `AT_BUSY_ERROR`. No query |
@@ -117,14 +120,14 @@ Setters of the LoRaWAN stack work only with a stack that is not busy (`LoRaMacIs
 | `AT+RXWIN1=0,0` | `+RXWIN1: 0,0` | `AT_rxwin1_set()` | - | only `0,0` (RX1 on the uplink frequency) is accepted, other valid numbers `AT_ERROR`, bad syntax / ch >= 16 `AT_PARAM_ERROR`. Nothing is changed |
 | `AT+KEY=NWKSKEY\|APPSKEY,"<32 hex>"` | `+KEY: <name> <32 hex>` | `AT_key_set()` | NVM (stored at once) | hex without separators, quotes optional, `:`/space between bytes tolerated. Works also with an active session. Busy `AT_BUSY_ERROR`, store failure `AT_ERROR`. In TEST the key is set in RAM, the store is refused (`AT_ERROR`) and the key is lost when leaving TEST |
 | `AT+ID=DevAddr,"<8 hex>"` | `+ID: DevAddr, XX:XX:XX:XX` | `AT_id_set()` | NVM (stored at once) | as `AT+KEY` (also in TEST), works with an active session. Busy `AT_BUSY_ERROR`, store failure `AT_ERROR` |
-| `AT+PROFILE=<n>` | `+PROFILE: <n>`, then reset | `AT_profile_set()` -> [auto_init.c](../STM32CubeIDE/LoRaWAN/App/auto_init.c) `profile_set()`, then `dev_reset()` | EEPROM (profile's EE part, profile ID, `init_phase`) | nothing is applied before the reset; the next boot applies the profile ([boot.md](boot.md)). Bad number / no such profile / Class B profile in a build without Class B `AT_PARAM_ERROR`, busy or uplink in progress `AT_BUSY_ERROR`, DevAddr 0 or equal to the chip-UID default (activated or not) / EEPROM failure `AT_ERROR`. Allowed in TEST. Overwrites earlier AT setters of the profile's values |
+| `AT+PROFILE=<n>` | `+PROFILE: <n>`, then reset | `AT_profile_set()` -> [auto_init.c](../STM32CubeIDE/Modem/config/auto_init.c) `profile_set()`, then `dev_reset()` | EEPROM (profile's EE part, profile ID, `init_phase`) | nothing is applied before the reset; the next boot applies the profile ([boot.md](boot.md)). Bad number / no such profile / Class B profile in a build without Class B `AT_PARAM_ERROR`, busy or uplink in progress `AT_BUSY_ERROR`, DevAddr 0 or equal to the chip-UID default (activated or not) / EEPROM failure `AT_ERROR`. Allowed in TEST. Overwrites earlier AT setters of the profile's values |
 | `AT+PROFILE` / `AT+PROFILE?` | `+PROFILE: NONE` \| `+PROFILE: <n>, DONE` \| `+PROFILE: <n>, PENDING` | `AT_profile_get()` -> `profile_report()` | - | NONE = not configured; PENDING = stored, not applied yet or applying it at boot failed (retried at the next boot) |
-| `AT+PORT=<1..255>` | `+PORT: <n>` | `AT_port_set()` -> [lw_link.c](../STM32CubeIDE/LoRaWAN/App/lw_link.c) `lw_port_set()` | EEPROM `port` | default 8. FPort of `MSGHEX/CMSGHEX` |
+| `AT+PORT=<1..255>` | `+PORT: <n>` | `AT_port_set()` -> [lw_link.c](../STM32CubeIDE/Modem/lw/lw_link.c) `lw_port_set()` | EEPROM `port` | default 8. FPort of `MSGHEX/CMSGHEX` |
 | `AT+PORT` / `AT+PORT?` | `+PORT: <n>` | `AT_port_get()` | - | |
 | `AT+RETRY=<0..254>` | `+RETRY: <n>` | `AT_retry_set()` -> `lw_retry_set()` | EEPROM `retry` | default 1. Transmissions of a confirmed uplink; `lw_send()` clamps to 1..15. No query |
 | `AT+REPT=<1..15>` | `+REPT: <n>` | `AT_rept_set()` -> `lw_rept_set()` | NVM (`NbTrans`) | transmissions of an unconfirmed uplink. `AT_BUSY_ERROR` while an uplink is in progress. No query |
 | `AT+EEPROM=<addr>,<val>` | `+EEPROM: AA, VV` (hex) | `AT_eeprom_set()` -> `ee_write()` | EEPROM user area | addr `0..5F`, val `0..FF` (hex, no prefix), else `AT_PARAM_ERROR`. Stored in virtual address `EE_VA_USER_BASE + addr` (VA 17..112) |
-| `AT+EEPROM=<addr>` | `+EEPROM: AA, VV` | `AT_eeprom_get()` | - | never written address reads `00` |
+| `AT+EEPROM=<addr>` | `+EEPROM: AA, VV` | `AT_eeprom_get()` | - | never written address (`EE_NO_DATA`) reads `00`; any other read error gives `AT_ERROR` |
 
 ### `AT+LW=<par>[,<value>]`
 
@@ -136,9 +139,9 @@ One command, handlers `AT_lw_set()` / `AT_lw_get()`. `AT+LW=<par>` without value
 | `DC` | `=DC,ON\|OFF` -> `+LW: DC, ON\|OFF, 0` | `lw_dc_set()` | EEPROM `dc` | third field (MaxDCycle) is always 0, not settable. No getter. LmHandlerConfigure() resets the stack value to the region default at boot / TEST->LWABP, `lw_boot_apply()` sets it again |
 | `NET` | `=NET,ON\|OFF` -> `+LW: NET, ON\|OFF` | `lw_net_set()` | EEPROM `net` | ON = public sync word. No NVM store (the NVM setters of the host's configuration block store themselves). Same stack-reset caveat as DC |
 | `NET` | `=NET` / `?NET` -> `+LW: NET, ON\|OFF` | `AT_lw_net_get()` | - | value read from the stack |
-| `ULDL` | `=ULDL,<ul>,<dl>` -> `+LW: ULDL <ul>, <dl>` | `lw_ul_set()`, `lw_dl_set()` | NVM | `<ul>` = next uplink counter (stack keeps `FCntUp = ul-1`, 0 is treated as 1). `<dl>` 0 = no downlink yet. One store for both values. `AT_ERROR` in TEST mode, busy `AT_BUSY_ERROR` |
+| `ULDL` | `=ULDL,<ul>,<dl>` -> `+LW: ULDL <ul>, <dl>` | `lw_ul_set()`, `lw_dl_set()` | NVM | `<ul>` = next uplink counter (stack keeps `FCntUp = ul-1`, 0 is treated as 1); also resets the FCnt reserve (EEPROM, `lw_fcnt_reserve_reset()`, [persistence.md](persistence.md)) to `ul + 6`, also downwards. `AT_ERROR` when the reserve cannot be written. `<dl>` 0 = no downlink yet. One store for both values. `AT_ERROR` in TEST mode, busy `AT_BUSY_ERROR` |
 | `ULDL` | `=ULDL` / `?ULDL` -> `+LW: ULDL <ul>, <dl>` | `AT_lw_uldl_get()` | - | `<ul>` is next uplink counter |
-| `CT` | `=CT,ON\|OFF` -> `+LW: CT, ON\|OFF` | `lw_ct_set()` ([lw_options.c](../STM32CubeIDE/LoRaWAN/App/lw_options.c)) | EEPROM `ct` | default OFF = Seeed relaxations: any valid downlink ends a confirmed uplink (`LoRaMacAckRelaxed()`), `AT+CH` accepts frequencies outside the EU868 sub-bands. No getter |
+| `CT` | `=CT,ON\|OFF` -> `+LW: CT, ON\|OFF` | `lw_ct_set()` ([lw_options.c](../STM32CubeIDE/Modem/lw/lw_options.c)) | EEPROM `ct` | default OFF = Seeed relaxations: any valid downlink ends a confirmed uplink (`LoRaMacAckRelaxed()`), `AT+CH` accepts frequencies outside the EU868 sub-bands. No getter |
 | `LDRO` | `=LDRO,ON\|OFF\|AUTO` -> `+LW: LDRO, <value>` | `AT_lw_ldro_set()` | not stored | **echo only**, the radio driver keeps automatic LDRO (as Seeed: not memorable). Not in EEPROM or a profile |
 | `THLD` | `=THLD,<dBm>` -> `+LW: THLD, <dBm>` | `lw_thld_set()` | EEPROM `thld_dbm` | -128..0, 0 = listen-before-talk off, default -65. Read by `RegionEU868LbtThreshold()` |
 | `DUMRX` | `=DUMRX,ON\|OFF` -> `+LW: DUMRX, ON\|OFF` | `lw_dumrx_set()` | EEPROM `dumrx` | default ON: an unconfirmed uplink ends right after TX, RX windows are skipped (`LoRaMacSkipRxWindows()`); confirmed uplinks unaffected |
@@ -158,7 +161,7 @@ only with the next store (any NVM setter, `AT+RESET`, ...).
 ## Uplink and downlink
 
 `AT+MSGHEX="<hex>"` (unconfirmed) and `AT+CMSGHEX="<hex>"` (confirmed): `AT_msghex_set()` / `AT_cmsghex_set()` ->
-`AT_msghex_send()` -> `lw_send()` ([lw_link.c](../STM32CubeIDE/LoRaWAN/App/lw_link.c)). No query / run form.
+`AT_msghex_send()` -> `lw_send()` ([lw_link.c](../STM32CubeIDE/Modem/lw/lw_link.c)). No query / run form.
 
 - **Payload:** hex digits (two per byte, upper or lower case), optional surrounding quotes, `:` or space between
   bytes tolerated, max 242 bytes (an empty payload is allowed). Odd digit count or other characters:
@@ -169,30 +172,30 @@ only with the next store (any NVM setter, `AT+RESET`, ...).
 
 | Case | Output (then the error line, if any) |
 |---|---|
-| TEST mode | `AT_ERROR` |
-| stack busy or previous uplink running | `+<NAME>: LoRaWAN modem is busy`, `AT_BUSY_ERROR` |
+| TEST mode, or the FCnt reserve could not be written to EEPROM (nothing is sent) | `AT_ERROR` |
+| stack busy or previous uplink running (an `lw_send()` uplink is busy until its `Done` / `No ACK` / `ERROR` line) | `+<NAME>: LoRaWAN modem is busy`, `AT_BUSY_ERROR` |
 | payload longer than the current maximum (DR dependent) | `+<NAME>: Length error <max>`, `AT_PARAM_ERROR` |
 | accepted, unconfirmed | `+MSGHEX: Start` ... `+MSGHEX: Done` |
 | accepted, confirmed | `+CMSGHEX: Start`, `+CMSGHEX: Wait ACK` ... `+CMSGHEX: ACK Received`, `+CMSGHEX: Done` |
 | confirmed, no ACK after all retries | `+CMSGHEX: No ACK` (no `Done`: the host would take it as success) |
 | TX error / timeout (unconfirmed) | `+MSGHEX: ERROR` |
 | duty cycle | `+<NAME>: Start`, `+<NAME>: No band in <ms>ms`, `AT_ERROR` |
-| not activated | `+<NAME>: Start`, `+<NAME>: Please join network first`, `AT_ERROR`. With a profile (`init_phase` FIRST / DONE) only the boot activates; without a profile (`INIT_PHASE_NONE`) the send activates first (`lw_activate()`) and this answer means the activation failed |
+| not activated | `+<NAME>: Start`, `+<NAME>: Please join network first`, `AT_ERROR`. The send never activates (with or without a profile); the host sends `AT+MODE=LWABP` first (or the boot activates a configured module) |
 | no free channel (LBT, `AT+LW=THLD`) or other send error | `+<NAME>: Start`, `+<NAME>: No free channel`, `AT_ERROR` |
 
   With `AT+LW=DUMRX,ON` (default) `Done` of an unconfirmed uplink comes right after the TX; downlinks and MAC commands in
   RX1/RX2 are not received for it. Uplinks sent by other code via `lw_send()` produce no AT output.
-- **Downlinks** are reported by `+EVT:` lines (see "Unsolicited output").
+- **Downlinks** are reported by `+EVT:` lines (see "Unsolicited output"), before the closing `Done` of the uplink.
 
 ## Work mode
 
 `AT+MODE=LWABP|TEST` -> `+MODE: LWABP|TEST`; `AT+MODE` / `AT+MODE?` -> same line. `AT_mode_set()` / `AT_mode_get()` ->
-[lw_core.c](../STM32CubeIDE/LoRaWAN/App/lw_core.c) `lw_mode_set()`. State: not stored, `lw_mode_get()` = LoRaMac stopped (TEST); LWABP after every reset.
+[lw_core.c](../STM32CubeIDE/Modem/lw/lw_core.c) `lw_mode_set()`. State: not stored, `lw_mode_get()` = LoRaMac stopped (TEST); LWABP after every reset.
 Else `AT_PARAM_ERROR`; a failure (e.g. stack busy when entering TEST) gives `AT_ERROR`.
 
 - **LWABP:** normal LoRaWAN operation. Switching from TEST stops the test, reconfigures the stack
   (`LoRaWAN_Reconfigure()`: restores the context saved at TEST entry, re-applies EEPROM DR/DC/NET), starts LoRaMac if needed and activates ABP
-  if there is no active session, but only without a profile (`init_phase` NONE; with a profile the boot activates). `AT_ERROR` if the activation fails.
+  if there is no active session (`lw_activate()`), with or without a profile. `AT_ERROR` if the activation fails.
 - **TEST:** stores the NVM context, then halts and stops LoRaMac (the context is kept in RAM). Busy MAC: `AT_BUSY_ERROR`. `lw_send()` and `lw_nvm_store()` are refused,
   `AT+LW=ULDL,...` returns `AT_ERROR`, NVM setters apply the value in RAM and return `AT_ERROR`, `AT+TEST=TXLRPKT/RXLRPKT` become available.
 

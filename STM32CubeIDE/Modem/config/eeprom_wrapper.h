@@ -34,6 +34,12 @@
 #define EE_VA_USER_BASE         17U   /* AT+EEPROM user area, 4 bytes per variable */
 #define EE_VA_USER_WORDS        96U   /* 96 x 4 B = 384 B, VA 17..112 */
 #define EE_VA_USER_MAX			(EE_VA_USER_BASE + EE_VA_USER_WORDS - 1)
+#define EE_VA_FCNT_RESERVE      113U  /* FCnt reserve S: no uplink has used a counter >= S (lw_fcnt_reserve()) */
+#define EE_VA_NVM_PAGE          114U  /* current NVM context page: 0 = A, 1 = B, no data = A (lw_nvm_write()) */
+
+/* Boot, before eeprom_vars_init(): EE_Init(); if it fails, erases the EEPROM pages and tries again.
+   Never stops the modem; the result is not reported (EE_OK, or the last EE_* error). */
+EE_Status eeprom_init(void);
 
 EE_Status ee_write(uint16_t va, uint32_t data);
 

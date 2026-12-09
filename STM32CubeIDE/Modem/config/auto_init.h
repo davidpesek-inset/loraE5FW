@@ -30,7 +30,7 @@
  *    RX1 / RX2 delay, rept, class), one store of the whole context, init_phase INIT_PHASE_DONE.
  *    Then prints the status line (profile_report()). A failed step leaves INIT_PHASE_FIRST (from DONE
  *    it is set back to FIRST), so the line says PENDING and the next boot tries again.
- * 3. INIT_PHASE_NONE: nothing (AT-commands-only setup; AT+MODE=LWABP or the first send activates).
+ * 3. INIT_PHASE_NONE: nothing (AT-commands-only setup; AT+MODE=LWABP activates).
  *    INIT_PHASE_DONE with an activated context: nothing, no status line.
  * 4. Context restored from the RAM copy (watchdog reset, or a dev_reset() that could not store) and no
  *    successful apply: stores the whole context, flash may be older.

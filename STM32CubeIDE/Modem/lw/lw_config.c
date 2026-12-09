@@ -18,6 +18,7 @@
 #include "LoRaMacCrypto.h"
 
 #include "lw_core.h"
+#include "lw_link.h"                /* lw_fcnt_reserve_reset() */
 #include "lw_config.h"
 
 LW_Status_t lw_region_set(LoRaMacRegion_t regionSet){
@@ -370,6 +371,10 @@ LW_Status_t lw_ul_set(uint32_t ul){
 	}
 	else{
 		DEBUG_PRINTF("Uplink counter not changed\r\n");
+	}
+	/* The reserve follows, also down (FCnt reset on the network server); written only when it changes */
+	if (lw_fcnt_reserve_reset(ul) != LW_OK){
+		return LW_ERROR;
 	}
 	return lw_nvm_changed();
 }

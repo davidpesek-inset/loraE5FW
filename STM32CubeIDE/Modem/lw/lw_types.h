@@ -42,7 +42,8 @@ typedef enum eLW_TxResult
 /**
  * @brief Callback at the end of an uplink sent by lw_send().
  *
- * Called from lw_tx_done() (OnTxData), i.e. from the LmHandler process context, not from an interrupt.
+ * Called from lw_tx_finish() (sequencer task after OnTxData, after the downlink and the NVM check), not
+ * from an interrupt.
  * Registered with lw_set_tx_done_callback().
  *
  * @param result    End of the uplink, see #LW_TxResult_t.

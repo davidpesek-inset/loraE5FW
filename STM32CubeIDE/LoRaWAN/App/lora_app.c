@@ -214,17 +214,6 @@ static uint8_t FLASH_RAM_buffer[FLASH_IF_BUFFER_SIZE];
 /* Exported functions ---------------------------------------------------------*/
 /* USER CODE BEGIN EF */
 
-/* ABP activation, only if not active yet. forceRejoin = true: with false LmHandlerJoin() skips the
-   join request when a context was restored (CtxRestoreDone, e.g. from the RAM copy) but is not
-   activated. The ABP join does not reset FCnt or the MAC parameters */
-void LoRaWAN_StartAbp(void)
-{
-  if (LmHandlerJoinStatus() != LORAMAC_HANDLER_SET)
-  {
-    LmHandlerJoin(ACTIVATION_TYPE_ABP, true);
-  }
-}
-
 /* Re-runs LmHandlerConfigure(): gives the radio back to LoRaMac after the radio test mode
    (TST_* functions call Radio.Init() with their own callbacks). The context is restored from
    the RAM backup, call LmHandlerHalt() before entering the test mode to refresh it. */
@@ -232,6 +221,7 @@ void LoRaWAN_Reconfigure(void)
 {
 	DEBUG_PRINTF("Reconfiguring LoRaWAN stack with eeprom user values\r\n");
 	LmHandlerConfigure(&LmHandlerParams);
+	lw_fcnt_boot();
 	(void)lw_boot_apply();
 }
 /* USER CODE END EF */
@@ -283,6 +273,8 @@ void LoRaWAN_Init(void)
   {
     Error_Handler();
   }
+  /* Before LmHandlerConfigure(): the restore reads the current NVM page */
+  lw_nvm_page_init();
 
   /* USER CODE END LoRaWAN_Init_1 */
 
@@ -299,6 +291,9 @@ void LoRaWAN_Init(void)
   LmHandlerConfigure(&LmHandlerParams);
 
   /* USER CODE BEGIN LoRaWAN_Init_Last */
+  lw_fcnt_boot();                      /* uplink counter from the FCnt reserve (power cut) */
+  /* End of an uplink cycle: NVM check, then Done (lw_tx_finish()), posted by OnTxData */
+  UTIL_SEQ_RegTask((1 << CFG_SEQ_Task_LoRaStoreContextEvent), UTIL_SEQ_RFU, lw_tx_finish);
   /* AT layer: end of AT+MSGHEX/CMSGHEX and +EVT lines of the downlinks (lw_link.c dispatches) */
   lw_set_tx_done_callback(AT_msghex_result);
   lw_set_rx_callback(AT_event_receive);
@@ -341,7 +336,13 @@ static void OnTxData(LmHandlerTxParams_t *params)
   /* USER CODE BEGIN OnTxData_1 */
   if ((params != NULL))
   {
-    lw_tx_done(params);                /* end of a lw_send() uplink -> lw_set_tx_done_callback() */
+    if (params->IsMcpsConfirm != 0U)   /* end of an uplink (MlmeConfirm() calls OnTxData too) */
+    {
+      (void)lw_fcnt_reserve();         /* also for uplinks the stack sent itself; radio idle here */
+      lw_tx_done(params);              /* end of a lw_send() uplink, reported by lw_tx_finish() */
+      /* After LoRaMacProcess(): downlink reported (OnRxData), NVM group CRCs updated */
+      UTIL_SEQ_SetTask((1 << CFG_SEQ_Task_LoRaStoreContextEvent), CFG_SEQ_Prio_0);
+    }
     AT_event_confirm(params);
   }
   /* USER CODE END OnTxData_1 */
@@ -451,7 +452,7 @@ static void OnNvmDataChange(LmHandlerNvmContextStates_t state)
 static void OnStoreContextRequest(void *nvm, uint32_t nvm_size)
 {
   /* USER CODE BEGIN OnStoreContextRequest_1 */
-  /* Flash at LW_NVM_ADDR (FLASH_IF_Write() erases the page itself); lw_nvm_store() reports the result */
+  /* Into the NVM page that is not current, then the page switch; lw_nvm_store() reports the result */
   lw_nvm_write(nvm, nvm_size);
   /* USER CODE END OnStoreContextRequest_1 */
   /* USER CODE BEGIN OnStoreContextRequest_Last */
@@ -462,7 +463,7 @@ static void OnStoreContextRequest(void *nvm, uint32_t nvm_size)
 static void OnRestoreContextRequest(void *nvm, uint32_t nvm_size)
 {
   /* USER CODE BEGIN OnRestoreContextRequest_1 */
-  /* Same flash address (LW_NVM_ADDR); also tells auto_init_run() that the context came from flash
+  /* Current NVM page (lw_nvm_page_init()); also tells auto_init_run() that the context came from flash
      (lw_ctx_from_ram()) */
   lw_nvm_read(nvm, nvm_size);
   /* USER CODE END OnRestoreContextRequest_1 */

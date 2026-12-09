@@ -8,7 +8,8 @@
   *   0x08000000 - 0x08039FFF  firmware           (FLASH, 232 KB)
   *   0x0803A000 - 0x0803BFFF  EEPROM emulation   (4 pages, 8 KB)  <- this file
   *   0x0803E500 - 0x0803E7FF  user keys region
-  *   0x0803F000 - 0x0803F7FF  LoRaWAN NVM        (page 126)
+  *   0x0803F000 - 0x0803F7FF  LoRaWAN NVM page A (page 126)
+  *   0x0803F800 - 0x0803FFFF  LoRaWAN NVM page B (page 127), see LW_NVM_PAGE_A / B (lw_core.h)
   *
   * Pages used = ((NB_OF_VARIABLES / 252, rounded up) * 2) * CYCLES_NUMBER + GUARD_PAGES_NUMBER
   *            = (1 * 2) * 1 + 2 = 4

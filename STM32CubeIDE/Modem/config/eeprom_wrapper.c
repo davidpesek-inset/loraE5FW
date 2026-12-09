@@ -8,7 +8,30 @@
 #include "main.h"             /* DEBUG_PRINTF */
 #include "eeprom_wrapper.h"
 
-_Static_assert((EE_VA_USER_BASE + EE_VA_USER_WORDS - 1U) <= NB_OF_VARIABLES, "VA must be 1..NB_OF_VARIABLES");
+/* The highest VA: keep it the last one defined in eeprom_wrapper.h */
+_Static_assert(EE_VA_NVM_PAGE <= NB_OF_VARIABLES, "VA must be 1..NB_OF_VARIABLES");
+_Static_assert(EE_VA_USER_MAX < EE_VA_FCNT_RESERVE, "user area overlaps the LoRaWAN variables");
+
+EE_Status eeprom_init(void)
+{
+  EE_Status status;
+
+  /* No DEBUG_PRINTF here: the trace (UART) is initialised later */
+  HAL_FLASH_Unlock();
+  status = EE_Init(EE_FORCED_ERASE);
+  if (status != EE_OK)
+  {
+    /* EE_Init() already repairs power cuts itself: what is left is a flash fault. Last resort: erase
+       all EEPROM pages (all settings lost, as a newly flashed modem) and initialise again */
+    status = EE_Format(EE_FORCED_ERASE);
+    if (status == EE_OK)
+    {
+      status = EE_Init(EE_FORCED_ERASE);
+    }
+  }
+  HAL_FLASH_Lock();
+  return status;
+}
 
 /* Writes one variable only when the stored value differs.
    EE_CleanUp() erases flash pages (CPU stalls): do not call during a LoRaWAN TX/RX window. */

@@ -2,15 +2,28 @@
 
 | Store | Where | Holds | Written by | Read at boot |
 |---|---|---|---|---|
-| EEPROM emulation | Flash from `0x0803A000` (ST `EEPROM_Emul`, `NB_OF_VARIABLES` = 132, [eeprom_emul_conf.h](../STM32CubeIDE/Core/Inc/eeprom_emul_conf.h)) | `eeprom_vars`, `init_phase`, profile ID, AT+EEPROM user area | `eeprom_set_*()` immediately, `eeprom_profile_write()` (`AT+PROFILE`), `eeprom_set_init_phase()` (profile apply); nothing else at boot | `eeprom_vars_init()` (read only) |
-| LoRaWAN NVM context | Flash page `0x0803F000` (`LW_NVM_ADDR`) | `LoRaMacNvmData_t`: keys, DevAddr, activation, FCnt, channels, DR, power, RX delays, class, ADR, NbTrans, ... | `lw_nvm_store()` (every NVM setter, key / DevAddr commands, reset, profile apply) | `LmHandlerConfigure()` (RAM copy first, then flash) |
-| Flash (const) | `profiles[]` ([init_config.c](../STM32CubeIDE/LoRaWAN/App/init_config.c)) | Configuration profiles | firmware build | `eeprom_vars_init()` (EE part), `profile_apply()` (NVM part) |
+| EEPROM emulation | Flash from `0x0803A000` (ST `EEPROM_Emul`, `NB_OF_VARIABLES` = 132, [eeprom_emul_conf.h](../STM32CubeIDE/Core/Inc/eeprom_emul_conf.h)) | `eeprom_vars`, `init_phase`, profile ID, AT+EEPROM user area | `eeprom_set_*()` immediately, `eeprom_profile_write()` (`AT+PROFILE`), `eeprom_set_init_phase()` (profile apply); nothing else at boot | `eeprom_init()` (EE_Init), then `eeprom_vars_init()` (read only) |
+| LoRaWAN NVM context | Two flash pages `0x0803F000` (`LW_NVM_PAGE_A`) and `0x0803F800` (`LW_NVM_PAGE_B`); the current one is EEPROM VA 114 | `LoRaMacNvmData_t`: keys, DevAddr, activation, FCnt, channels, DR, power, RX delays, class, ADR, NbTrans, ... | `lw_nvm_store()` (every NVM setter, key / DevAddr commands, reset, profile apply, `lw_nvm_check()` after an uplink) | `LmHandlerConfigure()` (RAM copy first, then the current page); `lw_nvm_page_init()` before it; `lw_fcnt_boot()` after it |
+| Flash (const) | `profiles[]` ([init_config.c](../STM32CubeIDE/Modem/config/init_config.c)) | Configuration profiles | firmware build | `eeprom_vars_init()` (EE part), `profile_apply()` (NVM part) |
 | RAM | `eeprom_vars`, `dev_state` | Live copy of the settings, device state | – | filled at every boot |
 
-Code: [eeprom_wrapper.h](../STM32CubeIDE/LoRaWAN/App/eeprom_wrapper.h) / [eeprom_wrapper.c](../STM32CubeIDE/LoRaWAN/App/eeprom_wrapper.c),
-[lw_core.c](../STM32CubeIDE/LoRaWAN/App/lw_core.c) → `lw_nvm_store()`.
+Code: [eeprom_wrapper.h](../STM32CubeIDE/Modem/config/eeprom_wrapper.h) / [eeprom_wrapper.c](../STM32CubeIDE/Modem/config/eeprom_wrapper.c),
+[lw_core.c](../STM32CubeIDE/Modem/lw/lw_core.c) → `lw_nvm_store()`.
 
 ## EEPROM variables
+
+Reads use `EE_ReadVariable32bits()` directly; writes go through `ee_write()` ([eeprom_wrapper.c](../STM32CubeIDE/Modem/config/eeprom_wrapper.c)).
+`eeprom_init()` (boot, from `main()`, before `eeprom_vars_init()`) is the only EEPROM failure handling: `EE_Init(EE_FORCED_ERASE)`; when it fails,
+`EE_Format(EE_FORCED_ERASE)` and `EE_Init()` again. It returns `EE_Status` (`EE_OK` or the last error); the caller ignores it, nothing is reported on the
+AT UART and the modem never stops. There are no availability guards.
+- After a successful erase and retry all settings are lost (modem not configured, `AT+PROFILE` needed). The NVM flash pages are untouched, but the page
+  index (VA 114) and the FCnt reserve (VA 113) are lost: page A is restored (possibly the older one) and the uplink counter can go back
+  ([known-issues.md](known-issues.md)).
+- If the retry fails too, the code reads and writes the EEPROM emulation as usual and the results are undefined: reads may fail or give `EE_NO_DATA`
+  (the defaults of the default profile stay), writes fail.
+
+Compile-time checks: `EE_VA_NVM_PAGE <= NB_OF_VARIABLES` and `EE_VA_USER_MAX < EE_VA_FCNT_RESERVE` (eeprom_wrapper.c);
+`sizeof(LoRaMacNvmData_t) <= LW_NVM_PAGE_SIZE` (2048 B, one flash page; lw_core.c, see NVM context below).
 
 | VA | Variable | Default | AT command |
 |---|---|---|---|
@@ -31,6 +44,8 @@ Code: [eeprom_wrapper.h](../STM32CubeIDE/LoRaWAN/App/eeprom_wrapper.h) / [eeprom
 | 15 | profile ID the modem is configured with (`EE_VA_PROFILE_ID`) | none (`PROFILE_NONE`; the default profile is used in RAM) | – (see [boot.md](boot.md)) |
 | 16 | reserved (hash of the applied profile, not implemented) | | – |
 | 17–112 | user area, 96 × 4 B | | AT+EEPROM |
+| 113 | FCnt reserve S (`EE_VA_FCNT_RESERVE`): no uplink has used a counter >= S; none = no reserve | none | `AT+LW=ULDL` (sets it), otherwise automatic (see "FCnt reserve") |
+| 114 | current NVM page (`EE_VA_NVM_PAGE`): 0 = A, 1 = B | none = A | automatic (`lw_nvm_write()`) |
 
 - `ee_write()` writes only when the value changed. A write may trigger `EE_CleanUp()`, which erases
   flash pages and stalls the CPU: not during a LoRaWAN TX / RX window.
@@ -50,11 +65,28 @@ Code: [eeprom_wrapper.h](../STM32CubeIDE/LoRaWAN/App/eeprom_wrapper.h) / [eeprom
 ## NVM context
 
 - Stored by `lw_nvm_store()` (no argument) → `LmHandlerNvmDataStore()` → `OnStoreContextRequest()` (lora_app.c) → `lw_nvm_write()`
-  ([lw_core.c](../STM32CubeIDE/LoRaWAN/App/lw_core.c)): `FLASH_IF_Write()` erases and writes the page `LW_NVM_ADDR`
-  (the restore callback calls `lw_nvm_read()`). The stack decides from its group CRCs: an unchanged context is not written (OK).
+  ([lw_core.c](../STM32CubeIDE/Modem/lw/lw_core.c)). The stack decides from its group CRCs: an unchanged context is not written (OK).
+  Right after `LmHandlerNvmDataStore()` (every path) `lw_nvm_store()` calls `LoRaMacClassBResumeBeaconing()`, see [stack-constraints.md](stack-constraints.md).
   Refused in TEST mode (`LW_ERROR`) and while LoRaMac is busy or an `lw_send()` uplink runs (`LW_BUSY_ERROR`)
   ([stack-constraints.md](stack-constraints.md)). A failed store flags all groups again, so the next one writes everything.
   There is no automatic retry.
+- **Two pages.** `lw_nvm_write()` writes the page that is not current (`FLASH_IF_Write()` erases, programs and verifies it), then
+  switches EE_VA_NVM_PAGE to it (`ee_write()`). A power cut during the page write leaves the current page complete; a power cut
+  before the switch keeps the old page. If the switch fails, `lw_nvm_page_init()` re-reads the index from EEPROM (`ee_write()` can fail after
+  the value was written) and the store counts as failed. The restore callback `lw_nvm_read()` reads the current page.
+  `lw_nvm_page_init()` loads the index in `LoRaWAN_Init()` before `LmHandlerConfigure()`; it is needed also when the context comes from
+  the RAM copy (a later store uses the index). A missing variable (never switched, EEPROM lost) = page A.
+  `lw_nvm_stored()` = pointer to the current page (read by `lw_nvm_check()`).
+- **Size check.** `LW_NVM_PAGE_SIZE` (2048 B, [lw_core.h](../STM32CubeIDE/Modem/lw/lw_core.h)) is one flash page; `_Static_assert` in lw_core.c breaks
+  the build if `sizeof(LoRaMacNvmData_t)` outgrows it (a store to page A would overwrite page B). The size is 1468 B (0x5BC, from the map / `nm`), 580 B spare.
+  It changes only with the build (LoRaWAN or region version, middleware update); Class B is already enabled and the channel array is already 96.
+- A store is slow and stalls the CPU (flash erase); the FCnt reserve write (`ee_write()`, may run `EE_CleanUp()`) happens before an uplink and
+  in `OnTxData()` after it, when the radio is idle.
+- **Network changes.** `lw_nvm_check()` (end of an uplink, see below) compares `MacGroup2.Crc32`, `RegionGroup2.Crc32` and
+  `MacGroup1.ChannelsTxPower` of the live context with the current page and calls `lw_nvm_store()` when they differ: DR, ADR
+  state, NbTrans, RX delays, channels and power changed by the network (MAC commands) reach flash after the uplink. Skipped in TEST,
+  while LoRaMac is busy or an `lw_send()` uplink is in progress (the end of that uplink checks again). The other groups (FCnt, runtime state)
+  change at every uplink and do not trigger a store.
 - **NVM setters store right away** (`lw_nvm_changed()` → `lw_nvm_store()`): channels, class, ADR, power, UL / DL counters, RX1 / RX2 delay, rept;
   also for an unchanged value (writes a change left by a failed store; nothing is written if nothing changed). `lw_nvm_defer(true)`
   suspends it: the profile apply and `AT+LW=ULDL` set several values and store once. In TEST mode the setters apply the value
@@ -72,10 +104,31 @@ Code: [eeprom_wrapper.h](../STM32CubeIDE/LoRaWAN/App/eeprom_wrapper.h) / [eeprom
   A watchdog reset also leaves the RAM copy, so it takes the same path.
 - Overwritten after every restore: DC and NET (`LmHandlerConfigure()` defaults) and DR; all three are set again by `lw_boot_apply()`
   from EEPROM.
-- FCnt progress reaches flash only with a store; a power cycle loses the progress since the last store
-  ([known-issues.md](known-issues.md)).
 
-## Profiles and live data ([init_config.h](../STM32CubeIDE/LoRaWAN/App/init_config.h))
+## End of an uplink
+
+`OnTxData()` ([lora_app.c](../STM32CubeIDE/LoRaWAN/App/lora_app.c)) acts on an MCPS confirm only: `lw_fcnt_reserve()`, `lw_tx_done()`, then it
+posts the sequencer task `CFG_SEQ_Task_LoRaStoreContextEvent` = `lw_tx_finish()` ([lw_link.c](../STM32CubeIDE/Modem/lw/lw_link.c)). The task runs after
+`LoRaMacProcess()` has handled the downlink and updated the group CRCs ([stack-constraints.md](stack-constraints.md)): `lw_tx_finish()` runs
+`lw_nvm_check()` and then the TX-done callback (`AT_msghex_result()`: `Done`). `Done` therefore means sent and saved; downlink lines come before it
+([at-commands.md](at-commands.md)). Details in [architecture.md](architecture.md).
+
+## FCnt reserve
+
+The uplink counter (`FCntUp` in the NVM context) is not stored after every uplink. EEPROM VA 113 holds S: no uplink has ever used
+a counter >= S ([lw_link.c](../STM32CubeIDE/Modem/lw/lw_link.c)).
+
+- `lw_fcnt_reserve()`: next = `FCntUp + 1`; when next + 1 >= S (or no S yet) writes S = next + 6 (`LW_FCNT_RESERVE`), i.e. one EEPROM write per
+  5 uplinks. Called in `lw_send()` before the confirmed-uplink NbTrans swap (a write failure gives `LW_ERROR` / `AT_ERROR`, nothing is sent) and
+  in `OnTxData()` for every MCPS confirm, also for uplinks the stack sends itself (e.g. an empty frame after a confirmed downlink).
+- `lw_fcnt_boot()`: called right after every `LmHandlerConfigure()` (`LoRaWAN_Init()`, `LoRaWAN_Reconfigure()`). When the restored
+  `FCntUp + 1` is lower than S, sets `FCntUp = S - 1`. After every boot (power cut, `AT+RESET`, TEST → LWABP) the counter therefore
+  skips up to 6 values; none is used twice, so a network server that checks the frame counter accepts the uplinks.
+- `AT+LW=ULDL` (`lw_ul_set()`) sets `FCntUp` and resets S with `lw_fcnt_reserve_reset()` (S = next + 6), also downwards (counter reset on the
+  network server).
+- Downlink counters and the other context groups reach flash only with a store made for another reason (`lw_nvm_check()` ignores them).
+
+## Profiles and live data ([init_config.h](../STM32CubeIDE/Modem/config/init_config.h))
 
 - `profiles[PROFILE_COUNT]` (`const`, flash): configuration profiles, currently three (`PROFILE_DEFAULT`, `PROFILE_EU868`, `PROFILE_DEFAULT_CLASS_B`).
   A profile has an **EE part** (`EepromVars_t`: UART baud and timeout, DR, DC, NET, THLD, DUMRX, port,

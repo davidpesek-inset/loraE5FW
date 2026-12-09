@@ -22,12 +22,34 @@
 - **Phase NONE: ADR and power are lost over a reset.** A context stored before any activation (activation NONE) is not
   counted as restored (`CtxRestoreDone` false): after a reset `LmHandlerConfigure()` / `LmHandlerJoin()` give ADR ON and the
   default TX power again. Decided, not fixed.
-- **Flash wear.** NVM setters store also for an unchanged value, and any uplink changes the FCnt, so the CRCs differ and the
-  next store writes the page (one 2 KB page erase per store). To be addressed by moving the EEPROM data into the NVM context later.
-- **FCnt progress is lost on a power cycle.** The NVM context is stored only by `lw_nvm_store()` (NVM setters, `AT+KEY` / `AT+ID`, profile apply,
-  TEST entry, `dev_reset()`), not after uplinks. A software reset keeps the progress (RAM copy, [persistence.md](persistence.md)), a power loss restarts the
-  counter from the last stored value and an ABP network server with frame-counter checking drops the uplinks (observed). Open: decide when to save it
-  (e.g. every N uplinks from the tx-done path), considering the wear above.
+- **Persistence redesign of 2026-12-09 (FCnt reserve, two NVM pages, store after network changes, `Done` after the store) is not tested on
+  hardware** (scratch build only). Decision: [decisions.md](decisions.md); description: [persistence.md](persistence.md).
+- **Flash wear.** NVM setters store also for an unchanged value; every store that writes erases one 2 KB page (alternating A / B, so each page takes
+  half of the stores), and `lw_nvm_check()` adds a store after an uplink whenever the network changed the configuration. The FCnt reserve is one EEPROM
+  write per 5 uplinks (EEPROM emulation cleans up by itself). To be addressed by moving the EEPROM data into the NVM context later.
+- **`lw_nvm_check()` stores more than the network's changes.** The configuration CRCs include NbTrans and the "DR changed by LinkADRReq" flag:
+  an ADR backoff (the stack sets NbTrans to 1) and a `LinkADRReq` that raises the DR are stored now. Consequences: `AT+REPT` can be lost (NbTrans
+  is 1 after a reboot), and the stored flag makes the stack use the EEPROM DR after a reboot (see "Open question: `AT+DR` with ADR on").
+- **A context that cannot be restored runs with the default identity.** When the context fails the CRC checks (e.g. the `LoRaMacNvmData_t` layout changed
+  with a firmware update) the stack starts with its defaults, like a lost context (next item).
+- **Accepted risk: an EEPROM erase can restore the older NVM page and reuse FCnt.** `eeprom_init()` erases the EEPROM when `EE_Init()` fails and initialises it again:
+  settings, the NVM page index (VA 114) and the FCnt reserve (VA 113) are lost, the NVM pages stay. Page A is restored, even if page B was newer, and
+  the uplink counter can go back (a network server rejects the counters as replays). It needs a flash hardware fault, a wrong configuration or real
+  corruption (ST's `EE_Init()` repairs power cuts itself), so there is no handling (no content-based page choice) and nothing is reported
+  ([decisions.md](decisions.md)). Not tested on a device.
+- **Accepted risk: EEPROM unusable after the erase and retry: undefined behaviour.** When `EE_Format()` / the second `EE_Init()` fails, `eeprom_init()`
+  returns the error, nobody looks at it, and the code reads and writes the EEPROM emulation as usual (no availability guard). Reads may fail or give
+  `EE_NO_DATA` (the default profile values stay, including the UART baud rate); writes fail, so `AT+PROFILE` / setters most likely return `AT_ERROR`,
+  no NVM store (the page index cannot be written) and no uplink (the FCnt reserve cannot be written). No reduced mode and no message to the host
+  ([decisions.md](decisions.md)). Not tested on a device.
+- **EEPROM loss restores page A.** EE_VA_NVM_PAGE missing = page A: if the EEPROM is lost while page B was current, an older context is restored
+  (FCnt reserve lost too: the counter can restart from the stored value). Page B and the option bytes (flash protection of `0x0803F800`) were
+  not checked on a device.
+- **`AT+LW=ULDL` in TEST mode** writes the FCnt reserve to EEPROM (`lw_fcnt_reserve_reset()`) before the store is refused, while the counter change in
+  RAM is lost when leaving TEST.
+- **The ESP driver must accept the new order**: downlink `+EVT` lines come before `+MSGHEX: Done` / `+CMSGHEX: ACK Received, Done` (earlier after it).
+- **Counter skip.** After every boot the uplink counter skips up to 6 values (FCnt reserve), also after `AT+RESET`; a network server that
+  tolerates gaps in the counter is required (not checked against a server).
 - **Lost NVM context is applied with default keys.** With `init_phase` 1 / 2 and a lost NVM context (flash page lost, or
   `lw_abp_deactivate()` followed by a store) the module is not activated at boot, so the profile is applied again
   (`INIT_PHASE_DONE` and not activated), but with the stack's default keys (se-identity.h) and a DevAddr from the chip UID
@@ -39,11 +61,11 @@
   the MAC outside `lw_mode_set()` (or a failed restart) makes the modem report TEST and refuse
   uplinks / NVM stores. See [stack-constraints.md](stack-constraints.md).
 - **`lw_nvm_save_for_reset()` leaves the MAC halted** when the store was not possible: valid only right before the reset.
-- **`lw_activate()` blocks up to 1 s** (`LW_ACTIVATE_TIMEOUT_MS`) in the caller (boot, `lw_send()`, `AT+MODE=LWABP`); it runs `LmHandlerProcess()`
+- **`lw_activate()` blocks up to 1 s** (`LW_ACTIVATE_TIMEOUT_MS`) in the caller (boot, `AT+MODE=LWABP`); it runs `LmHandlerProcess()`
   itself, other sequencer tasks wait.
 - **Defaults between `LoRaWAN_Init()` and `auto_init_run()`.** `LmHandlerConfigure()` sets DC ON and public NET; `lw_boot_apply()`
   (first step of `auto_init_run()`) puts the EEPROM values (DR, DC, NET) back, also when not configured.
-- **Keys in the log.** `print_config()` ([demo_funcs.c](../STM32CubeIDE/LoRaWAN/App/demo_funcs.c)) prints NwkSKey and
+- **Keys in the log.** `print_config()` ([demo_funcs.c](../STM32CubeIDE/Modem/debug/demo_funcs.c)) prints NwkSKey and
   AppSKey in clear at `VLEVEL_H`. Nothing calls it now; it leaks the keys only when a caller adds it.
 
 ## AT layer ([at-commands.md](at-commands.md))

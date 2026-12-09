@@ -14,7 +14,7 @@ Project documentation of the LoRa-E5 LoRaWAN modem firmware. Project brief: [con
 | [vision.md](vision.md) | Goals and roadmap |
 | [build-test.md](build-test.md) | Toolchain, build switches, test builds, tests |
 
-API reference: Doxygen comments in the `LoRaWAN/App/*.h` headers
+API reference: Doxygen comments in the `Modem/lw/*.h` and `Modem/device/dev_system.h` headers
 (`doxygen Doxyfile` in `STM32CubeIDE/` → `STM32CubeIDE/docs/html/index.html`).
 
 ## Maintenance
@@ -24,7 +24,7 @@ API reference: Doxygen comments in the `LoRaWAN/App/*.h` headers
 
 ## Conventions
 - English, concise. Describe functional blocks, not every function.
-- Code links: file + function name, e.g. [auto_init.c](../STM32CubeIDE/LoRaWAN/App/auto_init.c) → `auto_init_run()`.
+- Code links: file + function name, e.g. [auto_init.c](../STM32CubeIDE/Modem/config/auto_init.c) → `auto_init_run()`.
   No line numbers.
 - Only facts verified in the code. Designs not implemented yet go to [known-issues.md](known-issues.md).
 - Paths in the docs are relative to the repo root (the git repo root is the project root); firmware code lives in `STM32CubeIDE/`.
