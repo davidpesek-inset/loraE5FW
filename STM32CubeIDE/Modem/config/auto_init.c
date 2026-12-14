@@ -78,6 +78,9 @@ void auto_init_run(void){
 		DEBUG_PRINTF("NVM context restored from RAM, storing it\r\n");
 		(void)lw_nvm_store_all();
 	}
+
+	/* A restored Class C context: LoRaMacStart() in LmHandlerConfigure() does not open the reception */
+	lw_mac_resume();
 }
 
 LW_Status_t profile_check(uint8_t id){

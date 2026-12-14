@@ -5,10 +5,12 @@
   The earlier version was tested on hardware 2026-11-23; the storage / boot redesign of 2026-12-08 ([decisions.md](decisions.md)) has no
   confirmed hardware test in the docs. Not implemented yet: the hash of the applied profile (EEPROM VA 16 is reserved).
   Consequence: a profile changed by a firmware update is not detected on a configured module.
-- **Class B and Class C are not implemented.** `LORAMAC_CLASSB_ENABLED` is 1 (Class B to be implemented later), so `AT+CLASS=B` and the
+- **Class B is not implemented, Class C is not tested.** `LORAMAC_CLASSB_ENABLED` is 1 (Class B to be implemented later), so `AT+CLASS=B` and the
   Class B profile (`PROFILE_DEFAULT_CLASS_B`) are accepted. At a boot of a configured module (`init_phase` DONE and activated) the profile is not
-  applied again and the class is not requested again. `AT+CLASS=C` is accepted, but RxC is not reopened
-  after a boot or an NVM store.
+  applied again and the class is not requested again. Class C: RxC is reopened by `lw_mac_resume()` after a store, the boot and TEST -> LWABP
+  ([stack-constraints.md](stack-constraints.md)); not tested on hardware yet. A Class C downlink that arrives during a store is lost (not detectable).
+  Every NVM setter store (and `AT+KEY` / `AT+ID`) can now return busy (`AT_BUSY_ERROR`) while a Class B window is open (beacon acquisition,
+  beacon, ping or multicast slot): the host must retry.
 - **Cleanup of the inherited ST AT layer (2026-11-13): hardware test confirmed only for `AT+ID`, `AT+KEY` and `AT+PROFILE`** (2026-11-23). Removed commands and functions, `live_config` -> `eeprom_vars` ([decisions.md](decisions.md)): the rest of the cleanup has no confirmed hardware test.
 - **Open question: `AT+DR` with ADR on.** With ABP and ADR on, uplinks stay at the minimum DR (DR0 in EU868) until the
   network sends the first `LinkADRReq` that raises the DR, whatever `AT+DR` / the profile `dr` says (`AT+DR=<non-zero>`

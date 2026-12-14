@@ -66,8 +66,8 @@ Compile-time checks: `EE_VA_NVM_PAGE <= NB_OF_VARIABLES` and `EE_VA_USER_MAX < E
 
 - Stored by `lw_nvm_store()` (no argument) → `LmHandlerNvmDataStore()` → `OnStoreContextRequest()` (lora_app.c) → `lw_nvm_write()`
   ([lw_core.c](../STM32CubeIDE/Modem/lw/lw_core.c)). The stack decides from its group CRCs: an unchanged context is not written (OK).
-  Right after `LmHandlerNvmDataStore()` (every path) `lw_nvm_store()` calls `LoRaMacClassBResumeBeaconing()`, see [stack-constraints.md](stack-constraints.md).
-  Refused in TEST mode (`LW_ERROR`) and while LoRaMac is busy or an `lw_send()` uplink runs (`LW_BUSY_ERROR`)
+  Right after `LmHandlerNvmDataStore()` (every path) `lw_nvm_store()` calls `lw_mac_resume()` (Class B beaconing, Class C reception), see [stack-constraints.md](stack-constraints.md).
+  Refused in TEST mode (`LW_ERROR`) and while LoRaMac is busy an `lw_send()` uplink runs or a Class B window is open (`LW_BUSY_ERROR`)
   ([stack-constraints.md](stack-constraints.md)). A failed store flags all groups again, so the next one writes everything.
   There is no automatic retry.
 - **Two pages.** `lw_nvm_write()` writes the page that is not current (`FLASH_IF_Write()` erases, programs and verifies it), then

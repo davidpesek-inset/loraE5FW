@@ -18,7 +18,7 @@
 #include "test_rf.h"
 #include "flash_if.h"
 #include "stm32_timer.h"
-#include "LoRaMacClassB.h"       /* LoRaMacClassBResumeBeaconing() */
+#include "LoRaMacClassB.h"       /* LoRaMacClassBResumeBeaconing(), LoRaMacClassBIs*Expected() */
 
 #include "lw_core.h"
 #include "lw_link.h"
@@ -65,12 +65,18 @@ LW_Status_t lw_nvm_store(void){
 		DEBUG_PRINTF("LoRaMac busy, cannot store NVM context\r\n");
 		return LW_BUSY_ERROR;
 	}
+	/* The halt puts the radio to sleep: it would cut off a beacon acquisition, a beacon or a ping /
+	   multicast slot reception. LoRaMacIsBusy() does not cover them (all false without Class B) */
+	if (LoRaMacClassBIsBeaconExpected() || LoRaMacClassBIsPingExpected() || LoRaMacClassBIsMulticastExpected()){
+		DEBUG_PRINTF("Class B RX window open, cannot store NVM context\r\n");
+		return LW_BUSY_ERROR;
+	}
 
 	nvm_write_ok = true;
 	ret = LmHandlerNvmDataStore();     /* halts LoRaMac, stores, restarts it */
-	/* The halt stops Class B beaconing (also when nothing was stored) and LoRaMacStart() does not resume
-	   it (the stack resumes only after the next uplink). No-op unless beaconing was halted */
-	LoRaMacClassBResumeBeaconing();
+	/* The halt (also when nothing was stored) stops Class B beaconing and puts the radio to sleep;
+	   LoRaMacStart() restores neither */
+	lw_mac_resume();
 	if (ret == LORAMAC_HANDLER_NVM_DATA_UP_TO_DATE){
 		DEBUG_PRINTF("NVM context not changed, nothing to store\r\n");
 		return LW_OK;
@@ -83,6 +89,29 @@ LW_Status_t lw_nvm_store(void){
 	}
 	DEBUG_PRINTF("NVM context stored\r\n");
 	return LW_OK;
+}
+
+void lw_mac_resume(void){
+	MibRequestConfirm_t mib;
+
+	if ((lw_mode_get() != 0U) || LoRaMacIsBusy()){
+		return;
+	}
+	/* Class B: the stack resumes beaconing itself only after the next uplink. No-op unless halted */
+	LoRaMacClassBResumeBeaconing();
+
+	mib.Type = MIB_DEVICE_CLASS;
+	if ((LoRaMacMibGetRequestConfirm(&mib) != LORAMAC_STATUS_OK) || (mib.Param.Class != CLASS_C)){
+		return;
+	}
+	/* Class C: LoRaMacStart() only marks the RxC slot, the radio stays asleep until the end of the next
+	   LoRaMacProcess(). Setting the same RxC channel again makes the stack reopen continuous reception
+	   (Radio.Sleep() + OpenContinuousRxCWindow(), only when activated). The context does not change */
+	mib.Type = MIB_RXC_CHANNEL;
+	if ((LoRaMacMibGetRequestConfirm(&mib) != LORAMAC_STATUS_OK) ||
+		(LoRaMacMibSetRequestConfirm(&mib) != LORAMAC_STATUS_OK)){
+		DEBUG_PRINTF("Class C reception not reopened\r\n");
+	}
 }
 
 LW_Status_t lw_nvm_store_all(void){
@@ -232,8 +261,11 @@ LW_Status_t lw_activate(void){
 
 LW_Status_t lw_mode_set(uint8_t mode){
 	if (mode == 0U){
+		bool from_test = (lw_mode_get() == 1U);
+		LW_Status_t ret;
+
 		DEBUG_PRINTF("Setting mode LWABP\r\n");
-		if (lw_mode_get() == 1U){
+		if (from_test){
 			/* TEST -> LWABP: radio test functions replaced the LoRaMac radio callbacks */
 			TST_stop();
 			LoRaWAN_Reconfigure();
@@ -243,7 +275,11 @@ LW_Status_t lw_mode_set(uint8_t mode){
 			LoRaMacStart();     /* LoRaMac running = LWABP */
 		}
 		/* Also with a profile: the profile apply at boot activates first too (no-op when activated) */
-		return lw_activate();
+		ret = lw_activate();
+		if (from_test){
+			lw_mac_resume();    /* restored Class C: reception not open after the restart */
+		}
+		return ret;
 	}
 	else if (mode == 1U){
 		if (lw_mode_get() == 0U){

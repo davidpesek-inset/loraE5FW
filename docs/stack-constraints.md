@@ -42,8 +42,8 @@ that our code depends on. It is not visible from our code; ignoring it causes re
   it writes DR / power from `LmHandlerParams` (our setters keep them in sync; `lw_boot_apply()` runs before, so the EEPROM DR is the
   default DR). It re-enables the default channels 0–2 and, at the join confirm, resets the class to `DefaultClass` (A).
   No `ResetMacParameters()`.
-- Class B / C only after the activation. Class C is accepted by `AT+CLASS=C` but not supported: RxC is not reopened
-  after a boot / store ([known-issues.md](known-issues.md)).
+- Class B / C only after the activation. Class C reception is reopened after a halt / restart by `lw_mac_resume()` (see NVM context below;
+  not tested on hardware, [known-issues.md](known-issues.md)).
 
 ## Working mode (LWABP / TEST)
 - There is no mode flag: `lw_mode_get()` ([lw_core.c](../STM32CubeIDE/Modem/lw/lw_core.c)) =
@@ -57,7 +57,7 @@ that our code depends on. It is not visible from our code; ignoring it causes re
   `LmHandlerSend()`, the only `LmHandlerJoin()` caller is `lw_activate()`.
 - TEST → LWABP (`lw_mode_set(0)`): `TST_stop()`, `LoRaWAN_Reconfigure()` (`LmHandlerConfigure()` restores the context from the RAM copy
   taken at TEST entry and restarts the MAC for an activated context), `LoRaMacStart()` if still stopped, then `lw_activate()`
-  (no-op when activated; with or without a profile).
+  (no-op when activated; with or without a profile), then `lw_mac_resume()` (restored Class C: `LoRaMacStart()` does not reopen RxC).
 - LWABP → TEST (`lw_mode_set(1)`): busy check, `lw_nvm_store()` first (flash then holds the FCnt progress: a power cycle in TEST
   restores from flash), then `LmHandlerHalt()` (refreshes the RAM copy) + `LoRaMacStop()`.
 
@@ -69,13 +69,21 @@ that our code depends on. It is not visible from our code; ignoring it causes re
 - The stack clears its change flags at the end of a store, also after a failed one: `lw_nvm_store()` then flags all groups again
   (`NvmDataMgmtEvent()`), so the next store writes everything. `lw_nvm_store_all()` flags all groups first (forced write).
 - Refused by `lw_nvm_store()`: TEST mode (`NvmDataMgmtStoreEnd()` calls `LoRaMacStart()` and would restart the MAC), LoRaMac busy
-  and an `lw_send()` uplink in progress (during a confirmed uplink `NbTrans` holds the retry count).
+  and an `lw_send()` uplink in progress (during a confirmed uplink `NbTrans` holds the retry count), and an open Class B window:
+  `LoRaMacClassBIsBeaconExpected()` (includes a pending beacon acquisition), `LoRaMacClassBIsPingExpected()`, `LoRaMacClassBIsMulticastExpected()`
+  (`LoRaMacIsBusy()` does not cover them; all false without Class B). The halt's radio sleep would cut off that reception.
 - Any FCnt change makes the CRCs differ, so a store after an uplink always writes flash. The configuration check after an uplink
   (`lw_nvm_check()`) therefore compares only the configuration CRCs (`MacGroup2`, `RegionGroup2`) and `ChannelsTxPower`, not the FCnt group.
-- The store's halt stops Class B beaconing: `LmHandlerNvmDataStore()` halts LoRaMac (`LoRaMacHalt()`), `LoRaMacStart()` in `NvmDataMgmtStoreEnd()` does
-  not resume beaconing (the stack resumes it only after the next uplink, `LoRaMacClassBResumeBeaconing()` in LoRaMac.c). `lw_nvm_store()` therefore
-  calls `LoRaMacClassBResumeBeaconing()` right after `LmHandlerNvmDataStore()` on every path (also when nothing was stored); it does nothing
-  unless beaconing was halted.
+- The store's halt stops Class B beaconing and puts the radio to sleep (closes Class C reception): `LmHandlerNvmDataStore()` halts LoRaMac
+  (`LoRaMacHalt()`), `LoRaMacStart()` in `NvmDataMgmtStoreEnd()` only marks the MAC idle (RxSlot = RX_SLOT_WIN_CLASS_C). Beaconing is resumed
+  by the stack only after the next uplink (`LoRaMacClassBResumeBeaconing()` in LoRaMac.c), Class C reception is reopened only at the end of the next `LoRaMacProcess()`.
+  `lw_nvm_store()` therefore calls `lw_mac_resume()` ([lw_core.c](../STM32CubeIDE/Modem/lw/lw_core.c)) right after `LmHandlerNvmDataStore()` on every path
+  (also when nothing was stored). The same applies after `LmHandlerConfigure()` + `LoRaMacStart()`: `lw_mac_resume()` is also called at the end of
+  `auto_init_run()` and by `lw_mode_set(0)` when leaving TEST.
+- `lw_mac_resume()`: does nothing in TEST mode or while `LoRaMacIsBusy()`. Class B: `LoRaMacClassBResumeBeaconing()` (no-op unless beaconing was halted).
+  Class C: reads `MIB_RXC_CHANNEL` and sets the same value back; `LoRaMacMibSetRequestConfirm()` then does `Radio.Sleep()` + `OpenContinuousRxCWindow()`
+  (only in Class C and activated); the context does not change. Class A: nothing.
+- Remaining risk: a Class C downlink that arrives while the store runs is lost (not detectable).
 - A store while not activated saves the activation as NONE.
 
 ## Order at the end of an uplink

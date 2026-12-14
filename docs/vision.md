@@ -40,7 +40,7 @@ Implemented (first version tested on hardware 2026-11-23; the redesign of 2026-1
 - A thin layer on top of the `lw_*` / `dev_*` API, no change to the ST middleware.
 
 ## Current state
-- EU868 and ABP only, Class A; Class B is compiled in but not implemented, Class C is accepted but not supported.
+- EU868 and ABP only, Class A; Class B is compiled in but not implemented, Class C is accepted (reception reopened by `lw_mac_resume()`, not tested on hardware).
 - AT layer separated from the C API; boot autoconfiguration with configuration profiles
   (hash open, [known-issues.md](known-issues.md)).
 

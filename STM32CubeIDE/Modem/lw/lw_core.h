@@ -47,17 +47,34 @@ LW_Status_t lw_nvm_get(LoRaMacNvmData_t** nvm);
  * On a failure all context groups are marked as changed again (NvmDataMgmtEvent()), so the next store
  * writes everything. There is no automatic retry.
  *
- * The store halts and restarts LoRaMac (LmHandlerNvmDataStore()). The halt stops Class B beaconing and
- * the restart does not resume it: it is resumed right after the store (LoRaMacClassBResumeBeaconing(),
- * no-op when beaconing was not running).
+ * The store halts and restarts LoRaMac (LmHandlerNvmDataStore()), also when nothing is written. The halt
+ * stops Class B beaconing and puts the radio to sleep (Class C reception closed); the restart restores
+ * neither: lw_mac_resume() runs right after the store, on every path.
+ *
+ * Refused while a Class B window is open (beacon acquisition, beacon, ping or multicast slot): the halt
+ * would cut off the reception. A Class C downlink that arrives during the store is lost (not detectable).
  *
  * Not possible in TEST mode: NvmDataMgmtStoreEnd() would restart LoRaMac (LoRaMacStart()).
  *
  * @retval LW_OK         Stored, or nothing changed.
  * @retval LW_ERROR      TEST mode, or the store / flash write failed.
- * @retval LW_BUSY_ERROR LoRaMac busy, or an lw_send() uplink is in progress.
+ * @retval LW_BUSY_ERROR LoRaMac busy, an lw_send() uplink in progress, or a Class B window open.
  */
 LW_Status_t lw_nvm_store(void);
+
+/**
+ * @brief Returns LoRaMac to the reception state of its class after a halt or a restart.
+ *
+ * LoRaMacStart() (after LoRaMacHalt(), LmHandlerConfigure() or LoRaWAN_Reconfigure()) sets the MAC idle
+ * but restores neither Class B beaconing nor Class C reception:
+ * - Class B: LoRaMacClassBResumeBeaconing() (no-op unless beaconing was halted);
+ * - Class C: reopens continuous reception (MIB_RXC_CHANNEL set to its current value; only when activated);
+ * - Class A: nothing.
+ *
+ * Called by lw_nvm_store(), at the end of the boot (auto_init_run()) and by lw_mode_set(0) when leaving
+ * TEST. Does nothing in TEST mode or while LoRaMac is busy (an RX1 / RX2 window would be cut off).
+ */
+void lw_mac_resume(void);
 
 /**
  * @brief Marks all NVM context groups as changed, then stores (lw_nvm_store()).
@@ -193,7 +210,7 @@ void lw_join_confirm(bool success);
  *
  * - 0 = LWABP: from TEST stops the radio test and reinitialises LoRaMac (LoRaWAN_Reconfigure()) and
  *   starts LoRaMac when it stays stopped, then activates ABP (lw_activate(), no-op when activated),
- *   with or without a profile.
+ *   with or without a profile; from TEST it then reopens Class C reception (lw_mac_resume()).
  * - 1 = TEST: stores the NVM context (an AT+RESET in TEST restores it from flash), then stops LoRaMac
  *   (LmHandlerHalt(), LoRaMacStop()); the radio is free for the RF tests. LmHandlerHalt() also
  *   refreshes the RAM copy of the NVM context used by LoRaWAN_Reconfigure().

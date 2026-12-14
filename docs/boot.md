@@ -50,6 +50,7 @@ context restored in step 4. After every boot the next uplink counter is at least
    **`INIT_PHASE_DONE` and activated:** debug log only; the restored context is used as it is.
 4. **Context from the RAM copy** (`lw_ctx_from_ram()`: watchdog reset, or `dev_reset()` could not store) and no successful apply:
    `lw_nvm_store_all()`, because flash may be older.
+5. **`lw_mac_resume()`** (always, last): a restored Class C context is not receiving after `LmHandlerConfigure()` (`LoRaMacStart()` does not open RxC); reopens it. No-op for Class A / B without halted beaconing.
 
 - Activation outside the boot: only `AT+MODE=LWABP` (`lw_mode_set(0)` → `lw_activate()`, no-op when activated), with or without a profile.
   `lw_send()` never activates: not activated → `LW_NOT_JOINED` ("Please join network first"). In the AT-only setup (`INIT_PHASE_NONE`)
@@ -99,6 +100,7 @@ flowchart TD
   N --> R
   D --> R
   R -- yes --> S["lw_nvm_store_all()"]
-  R -- no --> L["Main loop"]
-  S --> L
+  R -- no --> M["lw_mac_resume()"]
+  S --> M
+  M --> L["Main loop"]
 ```
